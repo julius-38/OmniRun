@@ -1,0 +1,139 @@
+export type RuntimeMode = 'local' | 'cloud-sandbox';
+
+export type RoutingMode = 'auto' | 'local' | 'cloud';
+
+export interface OmniRunModelConfig {
+  id: string;
+  repo: string;
+  file: string;
+  n_gpu_layers: number;
+  ctx_size: number;
+  system_prompt?: string;
+}
+
+export interface OmniRunConfig {
+  routing: {
+    default_mode: RoutingMode;
+    max_local_tokens: number;
+    complexity_triggers: string[];
+    fallback_on_local_error: boolean;
+  };
+  cloud: {
+    default_model: string;
+    reasoning_model: string;
+    temperature: number;
+  };
+  models: OmniRunModelConfig[];
+}
+
+export type LocalModelStatus =
+  | 'not_downloaded'
+  | 'downloading'
+  | 'downloaded'
+  | 'starting'
+  | 'loaded'
+  | 'error';
+
+export interface ConfiguredModelState extends OmniRunModelConfig {
+  localPath: string;
+  downloaded: boolean;
+  sizeBytes: number | null;
+  status: LocalModelStatus;
+  downloadProgress: number;
+  bytesDownloaded: number;
+  totalBytes: number | null;
+  port: number | null;
+  pid: number | null;
+  error: string | null;
+}
+
+export interface OllamaModelInfo {
+  id: string;
+  name: string;
+  tag: string;
+  digest: string;
+  blobPath: string;
+  sizeBytes: number;
+  sourceDir: string;
+  status: 'downloaded' | 'starting' | 'loaded' | 'error';
+  port: number | null;
+  pid: number | null;
+  error: string | null;
+}
+
+export interface HardwareTelemetry {
+  cpu: {
+    usagePct: number;
+    cores: number;
+    model: string;
+    loadAvg1m: number;
+  };
+  memory: {
+    usedBytes: number;
+    totalBytes: number;
+    usagePct: number;
+  };
+  gpu: {
+    available: boolean;
+    label: string;
+    name: string;
+    memoryUsedMB: number;
+    memoryTotalMB: number;
+    utilizationPct: number;
+  };
+}
+
+export interface OmniRunMeta {
+  engine: 'local' | 'cloud';
+  model: string;
+  reason: string;
+  latency_ms: number;
+  tokens_per_sec: number;
+}
+
+export interface TelemetryEntry {
+  id: string;
+  timestamp: string;
+  engine: 'local' | 'cloud';
+  model: string;
+  requestedModel: string;
+  reason: string;
+  latency_ms: number;
+  tokens_per_sec: number;
+  promptTokens: number;
+  completionTokens: number;
+  status: 'ok' | 'error';
+  errorMessage?: string;
+}
+
+export interface ActiveProcessInfo {
+  modelId: string;
+  port: number;
+  pid: number;
+  status: 'starting' | 'loaded';
+  startedAt: string;
+  modelPath: string;
+}
+
+export interface TelemetryPayload {
+  runtimeMode: RuntimeMode;
+  llamaServerPath: string | null;
+  cloudAvailable: boolean;
+  configSummary: {
+    default_mode: RoutingMode;
+    max_local_tokens: number;
+    fallback_on_local_error: boolean;
+    default_cloud_model: string;
+    reasoning_cloud_model: string;
+  };
+  hardware: HardwareTelemetry;
+  activeModels: ActiveProcessInfo[];
+  configuredModels: ConfiguredModelState[];
+  ollamaModels: OllamaModelInfo[];
+  recentRequests: TelemetryEntry[];
+}
+
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
