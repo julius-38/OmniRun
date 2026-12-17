@@ -2,6 +2,7 @@
 
 import {
   ArrowUp,
+  AudioLines,
   Check,
   Code2,
   Copy,
@@ -11,24 +12,48 @@ import {
   History,
   ImagePlus,
   Loader2,
+  Mic,
+  MicOff,
   Paperclip,
   Plus,
   SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
+  Volume2,
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import type {
+  AvatarBotState,
+  AvatarRoamMode,
   ChatAttachment,
   ChatContentPart,
   ConfiguredModelState,
+  GeminiTtsVoice,
   OllamaModelInfo,
   OmniRunMeta,
   RuntimeMode,
+  VoicePreferences,
+  VoiceSttEngine,
+  VoiceTtsEngine,
 } from '@/lib/types';
+import {
+  base64ToBlob,
+  blobToBase64,
+  type BrowserSpeechRecognition,
+  DEFAULT_VOICE_PREFERENCES,
+  getSpeechRecognitionConstructor,
+  isBrowserSpeechRecognitionSupported,
+  isBrowserSpeechSynthesisSupported,
+  loadVoicePreferences,
+  prepareBubbleSnippet,
+  prepareSpeechText,
+  saveVoicePreferences,
+  selectPreferredBrowserVoice,
+} from '@/lib/voice';
+import { AnimeVoiceBot } from './AnimeVoiceBot';
 
 interface ChatTesterProps {
   runtimeMode: RuntimeMode;
@@ -327,6 +352,19 @@ export function ChatTester({
   const [showApiSnippet, setShowApiSnippet] = useState(false);
   const [copiedCurl, setCopiedCurl] = useState(false);
 
+  // Voice Mode & Walking Anime Avatar Bot State
+  const [voicePrefs, setVoicePrefs] = useState<VoicePreferences>(DEFAULT_VOICE_PREFERENCES);
+  const [showVoiceSettings, setShowVoiceSettings] = useState(false);
+  const [isListening, setIsListening] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [voiceMuted, setVoiceMuted] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [interimTranscript, setInterimTranscript] = useState('');
+  const [bubbleText, setBubbleText] = useState('');
+  const [lastActiveEngine, setLastActiveEngine] = useState<'local' | 'cloud' | null>(null);
+  const [lastActiveModelName, setLastActiveModelName] = useState<string | null>(null);
+
   const scrollRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -334,12 +372,36 @@ export function ChatTester({
   const nextIdRef = useRef(0);
   const hydratedRef = useRef(false);
 
+  // Voice & Audio refs
+  const mouthLevelRef = useRef(0);
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
+  const activeAudioRef = useRef<HTMLAudioElement | null>(null);
+  const activeAudioUrlRef = useRef<string | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const lipSyncRafRef = useRef<number | null>(null);
+  const synthPulseRef = useRef<number>(0);
+  const voicePrefsRef = useRef<VoicePreferences>(DEFAULT_VOICE_PREFERENCES);
+  const voiceMutedRef = useRef(false);
+  const sendPromptRef = useRef<(promptText?: string) => Promise<void>>(async () => {});
+  const startListeningRef = useRef<() => Promise<void>>(async () => {});
+
+  useEffect(() => {
+    voicePrefsRef.current = voicePrefs;
+  }, [voicePrefs]);
+
+  useEffect(() => {
+    voiceMutedRef.current = voiceMuted;
+  }, [voiceMuted]);
+
   const effectiveModel =
     !cloudAvailable && (selectedModel === 'cloud' || selectedModel.startsWith('gemini-'))
       ? 'auto'
       : selectedModel;
 
-  // Hydrate saved chat threads from localStorage cleanly after mount
+  // Hydrate saved chat threads & voice preferences from localStorage cleanly after mount
   useEffect(() => {
     let active = true;
     Promise.resolve().then(() => {
@@ -361,6 +423,10 @@ export function ChatTester({
       } finally {
         hydratedRef.current = true;
       }
+
+      const loadedVoice = loadVoicePreferences();
+      setVoicePrefs(loadedVoice);
+      voicePrefsRef.current = loadedVoice;
     });
     return () => {
       active = false;
@@ -527,168 +593,652 @@ export function ChatTester({
     );
   };
 
-  const sendPrompt = async (promptText?: string) => {
-    const text = (promptText ?? input).trim();
-    const currentAttachments = promptText ? [] : attachments;
-    if ((!text && currentAttachments.length === 0) || streaming) return;
+      const updateVoicePrefs = (patch: Partial<VoicePreferences>) => {
+        setVoicePrefs((prev) => {
+          const next = { ...prev, ...patch };
+          voicePrefsRef.current = next;
+          saveVoicePreferences(next);
+          return next;
+        });
+      };
 
-    const finalPromptText =
-      text ||
-      (currentAttachments.some((a) => a.kind === 'image')
-        ? 'Describe what you see in the attached image(s).'
-        : 'Analyze the attached file(s).');
-
-    nextIdRef.current += 1;
-    const userId = `user-${nextIdRef.current}`;
-    nextIdRef.current += 1;
-    const assistantId = `asst-${nextIdRef.current}`;
-
-    const userMsg: TranscriptMessage = {
-      id: userId,
-      role: 'user',
-      content: finalPromptText,
-      attachments: currentAttachments.length > 0 ? currentAttachments : undefined,
-    };
-    const assistantPlaceholder: TranscriptMessage = {
-      id: assistantId,
-      role: 'assistant',
-      content: '',
-    };
-
-    const apiMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string | ChatContentPart[] }> = [];
-    if (systemPrompt.trim()) {
-      apiMessages.push({ role: 'system', content: systemPrompt.trim() });
-    }
-    for (const m of [...messages, userMsg]) {
-      apiMessages.push({
-        role: m.role,
-        content: buildOpenAIContent(m.content, m.attachments),
-      });
-    }
-
-    setMessages((prev) => [...prev, userMsg, assistantPlaceholder]);
-    if (!promptText) {
-      setInput('');
-      setAttachments([]);
-      setAttachError(null);
-    }
-    setStreaming(true);
-
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    try {
-      const response = await fetch('/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: effectiveModel,
-          messages: apiMessages,
-          stream: true,
-        }),
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
-        let errorMessage = `Request failed (${response.status})`;
-        try {
-          const errJson = (await response.json()) as { error?: { message?: string } };
-          if (errJson.error?.message) errorMessage = errJson.error.message;
-        } catch {
-          // ignore parse error
+      const clearLipSyncLoop = () => {
+        if (lipSyncRafRef.current !== null) {
+          window.cancelAnimationFrame(lipSyncRafRef.current);
+          lipSyncRafRef.current = null;
         }
-        setMessages((prev) =>
-          prev.map((m) => (m.id === assistantId ? { ...m, error: errorMessage } : m))
-        );
-        return;
-      }
+        mouthLevelRef.current = 0;
+      };
 
-      const contentType = response.headers.get('content-type') || '';
-      if (!contentType.includes('text/event-stream') || !response.body) {
-        const json = (await response.json()) as {
-          choices?: Array<{ message?: { content?: string } }>;
-          omnirun_meta?: OmniRunMeta;
-        };
-        const content = json.choices?.[0]?.message?.content || '';
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === assistantId ? { ...m, content, meta: json.omnirun_meta } : m
-          )
-        );
-        return;
-      }
+      const stopSpeaking = () => {
+        ttsAbortRef.current?.abort();
+        ttsAbortRef.current = null;
+        clearLipSyncLoop();
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let finalMeta: OmniRunMeta | undefined;
+        if (activeAudioRef.current) {
+          activeAudioRef.current.pause();
+          activeAudioRef.current.src = '';
+          activeAudioRef.current = null;
+        }
+        if (activeAudioUrlRef.current) {
+          URL.revokeObjectURL(activeAudioUrlRef.current);
+          activeAudioUrlRef.current = null;
+        }
+        if (isBrowserSpeechSynthesisSupported()) {
+          window.speechSynthesis.cancel();
+        }
+        setIsSpeaking(false);
+      };
 
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
-
-        for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
-          const payload = line.slice(5).trim();
-          if (payload === '[DONE]') continue;
-
+      const stopListening = () => {
+        if (recognitionRef.current) {
           try {
-            const parsed = JSON.parse(payload) as {
-              choices?: Array<{ delta?: { content?: string } }>;
-              omnirun_meta?: OmniRunMeta;
-              error?: { message?: string };
-            };
-            if (parsed.error?.message) {
-              const errMsg = parsed.error.message;
-              setMessages((prev) =>
-                prev.map((m) => (m.id === assistantId ? { ...m, error: errMsg } : m))
-              );
-              continue;
-            }
-            const delta = parsed.choices?.[0]?.delta?.content;
-            if (typeof delta === 'string' && delta.length > 0) {
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === assistantId ? { ...m, content: m.content + delta } : m
-                )
-              );
-            }
-            if (parsed.omnirun_meta) {
-              finalMeta = parsed.omnirun_meta;
-            }
+            recognitionRef.current.stop();
           } catch {
-            // ignore partial SSE chunk
+            // ignore stop errors
+          }
+          recognitionRef.current = null;
+        }
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+          try {
+            mediaRecorderRef.current.stop();
+          } catch {
+            // ignore stop errors
           }
         }
-      }
+        if (mediaStreamRef.current) {
+          mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+          mediaStreamRef.current = null;
+        }
+        setIsListening(false);
+      };
 
-      if (finalMeta) {
-        setMessages((prev) =>
-          prev.map((m) => (m.id === assistantId ? { ...m, meta: finalMeta } : m))
-        );
-      }
-    } catch (err) {
-      if ((err as Error).name !== 'AbortError') {
-        const message = err instanceof Error ? err.message : 'Streaming request failed.';
-        setMessages((prev) =>
-          prev.map((m) => (m.id === assistantId ? { ...m, error: message } : m))
-        );
-      }
-    } finally {
-      setStreaming(false);
-      abortRef.current = null;
-      onRequestCompleted();
-    }
-  };
+      // Cleanup audio/mic resources on unmount
+      useEffect(() => {
+        return () => {
+          ttsAbortRef.current?.abort();
+          if (lipSyncRafRef.current !== null) {
+            window.cancelAnimationFrame(lipSyncRafRef.current);
+          }
+          if (activeAudioRef.current) {
+            activeAudioRef.current.pause();
+          }
+          if (activeAudioUrlRef.current) {
+            URL.revokeObjectURL(activeAudioUrlRef.current);
+          }
+          if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+            window.speechSynthesis.cancel();
+          }
+          if (recognitionRef.current) {
+            try {
+              recognitionRef.current.abort();
+            } catch {
+              // ignore
+            }
+          }
+          if (mediaStreamRef.current) {
+            mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+          }
+        };
+      }, []);
 
-  const handleStop = () => {
-    abortRef.current?.abort();
-  };
+      const maybeResumeHandsFree = () => {
+        if (
+          voicePrefsRef.current.voiceModeEnabled &&
+          voicePrefsRef.current.handsFreeLoop &&
+          !voiceMutedRef.current
+        ) {
+          setTimeout(() => {
+            if (voicePrefsRef.current.voiceModeEnabled && voicePrefsRef.current.handsFreeLoop) {
+              void startListeningRef.current();
+            }
+          }, 360);
+        }
+      };
+
+      const speakWithBrowserSynthesis = (speechText: string) => {
+        if (!isBrowserSpeechSynthesisSupported()) {
+          setVoiceError('Browser speech synthesis is unavailable on this device.');
+          setIsSpeaking(false);
+          return;
+        }
+        window.speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(speechText);
+        const preferred = selectPreferredBrowserVoice();
+        if (preferred) utterance.voice = preferred;
+        utterance.rate = voicePrefsRef.current.speechRate;
+
+        setIsSpeaking(true);
+        synthPulseRef.current = 0.7;
+
+        const animateSynthMouth = (now: number) => {
+          synthPulseRef.current = Math.max(0.18, synthPulseRef.current * 0.94);
+          const wave = 0.35 + 0.65 * Math.abs(Math.sin(now * 0.016));
+          mouthLevelRef.current = Math.min(1, synthPulseRef.current * wave);
+          lipSyncRafRef.current = window.requestAnimationFrame(animateSynthMouth);
+        };
+        clearLipSyncLoop();
+        lipSyncRafRef.current = window.requestAnimationFrame(animateSynthMouth);
+
+        utterance.onboundary = () => {
+          synthPulseRef.current = 0.95;
+        };
+        utterance.onend = () => {
+          clearLipSyncLoop();
+          setIsSpeaking(false);
+          maybeResumeHandsFree();
+        };
+        utterance.onerror = () => {
+          clearLipSyncLoop();
+          setIsSpeaking(false);
+        };
+
+        window.speechSynthesis.speak(utterance);
+      };
+
+      const playWavWithLipSync = async (base64Audio: string, mimeType: string) => {
+        const blob = base64ToBlob(base64Audio, mimeType);
+        const url = URL.createObjectURL(blob);
+        activeAudioUrlRef.current = url;
+
+        const audio = new Audio(url);
+        audio.playbackRate = voicePrefsRef.current.speechRate;
+        activeAudioRef.current = audio;
+
+        let analyser: AnalyserNode | null = null;
+        let dataArray: Uint8Array<ArrayBuffer> | null = null;
+
+        try {
+          const AudioCtx =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+          if (!audioContextRef.current) {
+            audioContextRef.current = new AudioCtx();
+          }
+          if (audioContextRef.current.state === 'suspended') {
+            await audioContextRef.current.resume();
+          }
+          const src = audioContextRef.current.createMediaElementSource(audio);
+          analyser = audioContextRef.current.createAnalyser();
+          analyser.fftSize = 256;
+          src.connect(analyser);
+          analyser.connect(audioContextRef.current.destination);
+          dataArray = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+        } catch {
+          analyser = null;
+        }
+
+        setIsSpeaking(true);
+        clearLipSyncLoop();
+
+        const tickLipSync = (now: number) => {
+          if (analyser && dataArray) {
+            analyser.getByteTimeDomainData(dataArray);
+            let sum = 0;
+            for (let i = 0; i < dataArray.length; i++) {
+              const norm = (dataArray[i] - 128) / 128;
+              sum += norm * norm;
+            }
+            const rms = Math.sqrt(sum / dataArray.length);
+            mouthLevelRef.current = Math.min(1, rms * 5.2);
+          } else {
+            mouthLevelRef.current = 0.25 + 0.55 * Math.abs(Math.sin(now * 0.015));
+          }
+          lipSyncRafRef.current = window.requestAnimationFrame(tickLipSync);
+        };
+        lipSyncRafRef.current = window.requestAnimationFrame(tickLipSync);
+
+        audio.onended = () => {
+          clearLipSyncLoop();
+          setIsSpeaking(false);
+          if (activeAudioUrlRef.current === url) {
+            URL.revokeObjectURL(url);
+            activeAudioUrlRef.current = null;
+          }
+          activeAudioRef.current = null;
+          maybeResumeHandsFree();
+        };
+        audio.onerror = () => {
+          clearLipSyncLoop();
+          setIsSpeaking(false);
+          if (activeAudioUrlRef.current === url) {
+            URL.revokeObjectURL(url);
+            activeAudioUrlRef.current = null;
+          }
+          activeAudioRef.current = null;
+        };
+
+        await audio.play();
+      };
+
+      const speakReply = async (markdownText: string) => {
+        const snippet = prepareBubbleSnippet(markdownText);
+        if (snippet) {
+          setBubbleText(snippet);
+        }
+
+        if (!voicePrefsRef.current.voiceModeEnabled || voiceMutedRef.current) {
+          return;
+        }
+
+        const speechText = prepareSpeechText(markdownText);
+        if (!speechText) return;
+
+        stopSpeaking();
+        setVoiceError(null);
+
+        const useGeminiTts =
+          cloudAvailable && voicePrefsRef.current.ttsEngine !== 'browser';
+
+        if (!useGeminiTts) {
+          speakWithBrowserSynthesis(speechText);
+          return;
+        }
+
+        const controller = new AbortController();
+        ttsAbortRef.current = controller;
+        setIsSpeaking(true);
+
+        try {
+          const res = await fetch('/api/voice/tts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text: speechText,
+              voice: voicePrefsRef.current.geminiVoice,
+            }),
+            signal: controller.signal,
+          });
+          if (!res.ok) {
+            const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+            throw new Error(errBody.error || `TTS failed (${res.status})`);
+          }
+          const data = (await res.json()) as {
+            audioBase64: string;
+            mimeType: string;
+          };
+          if (controller.signal.aborted) return;
+          await playWavWithLipSync(data.audioBase64, data.mimeType || 'audio/wav');
+        } catch (err) {
+          if ((err as Error).name === 'AbortError') {
+            setIsSpeaking(false);
+            return;
+          }
+          if (
+            voicePrefsRef.current.ttsEngine === 'auto' &&
+            isBrowserSpeechSynthesisSupported()
+          ) {
+            speakWithBrowserSynthesis(speechText);
+          } else {
+            setIsSpeaking(false);
+            setVoiceError(
+              err instanceof Error ? err.message : 'Unable to play voice reply.'
+            );
+          }
+        }
+      };
+
+      const startListening = async () => {
+        if (streaming || isTranscribing) return;
+        setVoiceError(null);
+        stopSpeaking();
+
+        // Summon avatar automatically when user taps the voice button
+        if (!voicePrefsRef.current.voiceModeEnabled) {
+          updateVoicePrefs({ voiceModeEnabled: true });
+        }
+
+        const RecognitionCtor = getSpeechRecognitionConstructor();
+        const preferBrowserStt =
+          voicePrefsRef.current.sttEngine !== 'gemini' && RecognitionCtor !== null;
+
+        if (preferBrowserStt && RecognitionCtor) {
+          try {
+            const recognition = new RecognitionCtor();
+            recognition.continuous = false;
+            recognition.interimResults = true;
+            recognition.lang = 'en-US';
+
+            let finalCaptured = '';
+            let latestInterim = '';
+
+            recognition.onresult = (event) => {
+              let finals = '';
+              let interims = '';
+              for (let i = 0; i < event.results.length; i++) {
+                const res = event.results[i];
+                const chunk = res[0]?.transcript ?? '';
+                if (res.isFinal) {
+                  finals += chunk;
+                } else {
+                  interims += chunk;
+                }
+              }
+              finalCaptured = finals.trim();
+              latestInterim = `${finals} ${interims}`.trim();
+              setInterimTranscript(latestInterim);
+              if (latestInterim) {
+                setInput(latestInterim);
+              }
+            };
+
+            recognition.onerror = (ev) => {
+              if (ev.error !== 'no-speech' && ev.error !== 'aborted') {
+                setVoiceError(`Microphone error: ${ev.error}`);
+              }
+              setIsListening(false);
+              setInterimTranscript('');
+              recognitionRef.current = null;
+            };
+
+            recognition.onend = () => {
+              setIsListening(false);
+              recognitionRef.current = null;
+              const spoken = (finalCaptured || latestInterim).trim();
+              setInterimTranscript('');
+              if (spoken) {
+                setInput('');
+                void sendPromptRef.current(spoken);
+              }
+            };
+
+            recognitionRef.current = recognition;
+            setInterimTranscript('');
+            setIsListening(true);
+            recognition.start();
+            return;
+          } catch (err) {
+            setIsListening(false);
+            setVoiceError(
+              err instanceof Error ? err.message : 'Unable to start speech recognition.'
+            );
+            return;
+          }
+        }
+
+        // MediaRecorder + Gemini /api/voice/transcribe fallback
+        if (!cloudAvailable) {
+          setVoiceError(
+            'Browser Speech Recognition is unavailable here and Gemini transcription is disabled in Offline Local Mode.'
+          );
+          return;
+        }
+
+        if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+          setVoiceError('Audio recording is not supported in this browser.');
+          return;
+        }
+
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          mediaStreamRef.current = stream;
+          const mimeType = MediaRecorder.isTypeSupported('audio/webm')
+            ? 'audio/webm'
+            : MediaRecorder.isTypeSupported('audio/mp4')
+              ? 'audio/mp4'
+              : '';
+          const recorder = mimeType
+            ? new MediaRecorder(stream, { mimeType })
+            : new MediaRecorder(stream);
+          const chunks: BlobPart[] = [];
+
+          recorder.ondataavailable = (ev) => {
+            if (ev.data.size > 0) chunks.push(ev.data);
+          };
+
+          recorder.onstop = async () => {
+            setIsListening(false);
+            stream.getTracks().forEach((t) => t.stop());
+            mediaStreamRef.current = null;
+            mediaRecorderRef.current = null;
+            setInterimTranscript('');
+
+            const recordedBlob = new Blob(chunks, {
+              type: recorder.mimeType || 'audio/webm',
+            });
+            if (recordedBlob.size < 400) return;
+
+            setIsTranscribing(true);
+            try {
+              const audioBase64 = await blobToBase64(recordedBlob);
+              const res = await fetch('/api/voice/transcribe', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  audioBase64,
+                  mimeType: recordedBlob.type || 'audio/webm',
+                }),
+              });
+              const data = (await res.json()) as { transcript?: string; error?: string };
+              if (!res.ok) {
+                throw new Error(data.error || `Transcription failed (${res.status})`);
+              }
+              const transcript = (data.transcript || '').trim();
+              if (transcript) {
+                void sendPromptRef.current(transcript);
+              }
+            } catch (err) {
+              setVoiceError(
+                err instanceof Error ? err.message : 'Failed to transcribe voice recording.'
+              );
+            } finally {
+              setIsTranscribing(false);
+            }
+          };
+
+          mediaRecorderRef.current = recorder;
+          setInterimTranscript('Recording voice… click Mic again to send.');
+          setIsListening(true);
+          recorder.start();
+        } catch (err) {
+          setIsListening(false);
+          setVoiceError(
+            err instanceof Error ? err.message : 'Microphone permission denied.'
+          );
+        }
+      };
+
+      const toggleListening = () => {
+        if (isListening) {
+          stopListening();
+        } else {
+          void startListening();
+        }
+      };
+
+      const sendPrompt = async (promptText?: string) => {
+        const text = (promptText ?? input).trim();
+        const currentAttachments = promptText ? [] : attachments;
+        if ((!text && currentAttachments.length === 0) || streaming) return;
+
+        stopSpeaking();
+
+        const finalPromptText =
+          text ||
+          (currentAttachments.some((a) => a.kind === 'image')
+            ? 'Describe what you see in the attached image(s).'
+            : 'Analyze the attached file(s).');
+
+        nextIdRef.current += 1;
+        const userId = `user-${nextIdRef.current}`;
+        nextIdRef.current += 1;
+        const assistantId = `asst-${nextIdRef.current}`;
+
+        const userMsg: TranscriptMessage = {
+          id: userId,
+          role: 'user',
+          content: finalPromptText,
+          attachments: currentAttachments.length > 0 ? currentAttachments : undefined,
+        };
+        const assistantPlaceholder: TranscriptMessage = {
+          id: assistantId,
+          role: 'assistant',
+          content: '',
+        };
+
+        const apiMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string | ChatContentPart[] }> = [];
+        if (systemPrompt.trim()) {
+          apiMessages.push({ role: 'system', content: systemPrompt.trim() });
+        }
+        for (const m of [...messages, userMsg]) {
+          apiMessages.push({
+            role: m.role,
+            content: buildOpenAIContent(m.content, m.attachments),
+          });
+        }
+
+        setMessages((prev) => [...prev, userMsg, assistantPlaceholder]);
+        if (!promptText) {
+          setInput('');
+          setAttachments([]);
+          setAttachError(null);
+        }
+        setStreaming(true);
+
+        const controller = new AbortController();
+        abortRef.current = controller;
+        let accumulatedReply = '';
+        let finalMeta: OmniRunMeta | undefined;
+
+        try {
+          const response = await fetch('/v1/chat/completions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              model: effectiveModel,
+              messages: apiMessages,
+              stream: true,
+            }),
+            signal: controller.signal,
+          });
+
+          if (!response.ok) {
+            let errorMessage = `Request failed (${response.status})`;
+            try {
+              const errJson = (await response.json()) as { error?: { message?: string } };
+              if (errJson.error?.message) errorMessage = errJson.error.message;
+            } catch {
+              // ignore parse error
+            }
+            setMessages((prev) =>
+              prev.map((m) => (m.id === assistantId ? { ...m, error: errorMessage } : m))
+            );
+            setBubbleText(errorMessage);
+            return;
+          }
+
+          const contentType = response.headers.get('content-type') || '';
+          if (!contentType.includes('text/event-stream') || !response.body) {
+            const json = (await response.json()) as {
+              choices?: Array<{ message?: { content?: string } }>;
+              omnirun_meta?: OmniRunMeta;
+            };
+            const content = json.choices?.[0]?.message?.content || '';
+            accumulatedReply = content;
+            finalMeta = json.omnirun_meta;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantId ? { ...m, content, meta: json.omnirun_meta } : m
+              )
+            );
+            if (finalMeta) {
+              setLastActiveEngine(finalMeta.engine);
+              setLastActiveModelName(finalMeta.model);
+            }
+            if (content) {
+              void speakReply(content);
+            }
+            return;
+          }
+
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+
+            const lines = buffer.split('\n');
+            buffer = lines.pop() ?? '';
+
+            for (const rawLine of lines) {
+              const line = rawLine.trim();
+              if (!line.startsWith('data:')) continue;
+              const payload = line.slice(5).trim();
+              if (payload === '[DONE]') continue;
+
+              try {
+                const parsed = JSON.parse(payload) as {
+                  choices?: Array<{ delta?: { content?: string } }>;
+                  omnirun_meta?: OmniRunMeta;
+                  error?: { message?: string };
+                };
+                if (parsed.error?.message) {
+                  const errMsg = parsed.error.message;
+                  setMessages((prev) =>
+                    prev.map((m) => (m.id === assistantId ? { ...m, error: errMsg } : m))
+                  );
+                  setBubbleText(errMsg);
+                  continue;
+                }
+                const delta = parsed.choices?.[0]?.delta?.content;
+                if (typeof delta === 'string' && delta.length > 0) {
+                  accumulatedReply += delta;
+                  setMessages((prev) =>
+                    prev.map((m) =>
+                      m.id === assistantId ? { ...m, content: m.content + delta } : m
+                    )
+                  );
+                }
+                if (parsed.omnirun_meta) {
+                  finalMeta = parsed.omnirun_meta;
+                }
+              } catch {
+                // ignore partial SSE chunk
+              }
+            }
+          }
+
+          if (finalMeta) {
+            setMessages((prev) =>
+              prev.map((m) => (m.id === assistantId ? { ...m, meta: finalMeta } : m))
+            );
+            setLastActiveEngine(finalMeta.engine);
+            setLastActiveModelName(finalMeta.model);
+          }
+
+          if (accumulatedReply.trim()) {
+            void speakReply(accumulatedReply);
+          }
+        } catch (err) {
+          if ((err as Error).name !== 'AbortError') {
+            const message = err instanceof Error ? err.message : 'Streaming request failed.';
+            setMessages((prev) =>
+              prev.map((m) => (m.id === assistantId ? { ...m, error: message } : m))
+            );
+            setBubbleText(message);
+          }
+        } finally {
+          setStreaming(false);
+          abortRef.current = null;
+          onRequestCompleted();
+        }
+      };
+
+      useEffect(() => {
+        sendPromptRef.current = sendPrompt;
+      });
+
+      useEffect(() => {
+        startListeningRef.current = startListening;
+      });
+
+      const handleStop = () => {
+        abortRef.current?.abort();
+        stopSpeaking();
+      };
 
   const handleClear = () => {
     if (streaming) {
@@ -830,6 +1380,41 @@ export function ChatTester({
 
           <button
             type="button"
+            onClick={() => {
+              const nextEnabled = !voicePrefs.voiceModeEnabled;
+              if (!nextEnabled) {
+                stopSpeaking();
+                stopListening();
+              }
+              updateVoicePrefs({ voiceModeEnabled: nextEnabled });
+            }}
+            title="Toggle Voice Mode & Walking Anime Avatar Bot"
+            className={`inline-flex items-center gap-1.5 rounded border px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              voicePrefs.voiceModeEnabled
+                ? 'border-[#6366F1]/60 bg-[#6366F1]/15 text-[#FAFAFA]'
+                : 'border-[#27272F] bg-[#16161B] text-[#A1A1AA] hover:text-[#FAFAFA]'
+            }`}
+          >
+            <AudioLines className="h-3.5 w-3.5" />
+            Voice Bot
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowVoiceSettings((v) => !v)}
+            title="Voice & Avatar Settings"
+            aria-label="Voice and avatar settings"
+            className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              showVoiceSettings
+                ? 'border-[#6366F1]/50 bg-[#6366F1]/10 text-[#FAFAFA]'
+                : 'border-[#27272F] bg-[#16161B] text-[#A1A1AA] hover:text-[#FAFAFA]'
+            }`}
+          >
+            <Volume2 className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowSystemControls((v) => !v)}
             title="System prompt"
             className={`inline-flex items-center gap-1 rounded border px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
@@ -852,6 +1437,90 @@ export function ChatTester({
           </button>
         </div>
       </div>
+
+      {/* Collapsible Voice & Avatar Settings */}
+      {showVoiceSettings && (
+        <div className="border-b border-[#1E1E24] bg-[#0B0B0E] px-4 py-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#1E1E24]">
+            <div>
+              <span className="font-medium text-[#FAFAFA]">Voice Mode &amp; Anime Bot</span>
+              <span className="ml-2 font-mono text-[11px] text-[#71717A]">
+                {cloudAvailable ? 'Hybrid Browser + Gemini Audio' : 'Offline Browser Speech Only'}
+              </span>
+            </div>
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[#E4E4E7]">
+              <input
+                type="checkbox"
+                checked={voicePrefs.handsFreeLoop}
+                onChange={(e) => updateVoicePrefs({ handsFreeLoop: e.target.checked })}
+                className="h-3.5 w-3.5 rounded border-[#27272F] bg-[#16161B] accent-[#6366F1]"
+              />
+              Hands-free loop (auto-listen after speaking)
+            </label>
+          </div>
+
+          <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-4">
+            <div>
+              <label className="block text-[11px] text-[#A1A1AA]">Speech Input</label>
+              <select
+                value={voicePrefs.sttEngine}
+                onChange={(e) => updateVoicePrefs({ sttEngine: e.target.value as VoiceSttEngine })}
+                className="mt-1 w-full rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-xs text-[#FAFAFA] focus:border-[#6366F1] focus:outline-none"
+              >
+                <option value="auto">Auto (Browser + Gemini)</option>
+                <option value="browser">Browser Speech (Offline)</option>
+                <option value="gemini" disabled={!cloudAvailable}>
+                  Gemini Transcribe
+                </option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] text-[#A1A1AA]">Voice Output</label>
+              <select
+                value={voicePrefs.ttsEngine}
+                onChange={(e) => updateVoicePrefs({ ttsEngine: e.target.value as VoiceTtsEngine })}
+                className="mt-1 w-full rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-xs text-[#FAFAFA] focus:border-[#6366F1] focus:outline-none"
+              >
+                <option value="auto">Auto (Gemini + Browser)</option>
+                <option value="browser">Browser Speech (Offline)</option>
+                <option value="gemini" disabled={!cloudAvailable}>
+                  Gemini Flash Lite TTS
+                </option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] text-[#A1A1AA]">Gemini Voice</label>
+              <select
+                value={voicePrefs.geminiVoice}
+                disabled={!cloudAvailable || voicePrefs.ttsEngine === 'browser'}
+                onChange={(e) => updateVoicePrefs({ geminiVoice: e.target.value as GeminiTtsVoice })}
+                className="mt-1 w-full rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-xs text-[#FAFAFA] disabled:opacity-50 focus:border-[#6366F1] focus:outline-none"
+              >
+                <option value="Kore">Kore (Bright)</option>
+                <option value="Zephyr">Zephyr (Airy)</option>
+                <option value="Puck">Puck (Playful)</option>
+                <option value="Fenrir">Fenrir (Deep)</option>
+                <option value="Charon">Charon (Calm)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] text-[#A1A1AA]">Avatar Walk Mode</label>
+              <select
+                value={voicePrefs.roamMode}
+                onChange={(e) => updateVoicePrefs({ roamMode: e.target.value as AvatarRoamMode })}
+                className="mt-1 w-full rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-xs text-[#FAFAFA] focus:border-[#6366F1] focus:outline-none"
+              >
+                <option value="walkway">Bottom Walkway</option>
+                <option value="free">Free Screen Roam</option>
+                <option value="pinned">Pinned Position</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Collapsible OpenAI API Snippet */}
       {showApiSnippet && (
@@ -1130,6 +1799,20 @@ export function ChatTester({
         }}
         className="border-t border-[#1E1E24] bg-[#0D0D10] p-3"
       >
+        {voiceError && (
+          <div className="mb-2 flex items-center justify-between rounded border border-red-500/20 bg-red-500/10 px-2.5 py-1.5 text-xs text-red-300">
+            <span>{voiceError}</span>
+            <button
+              type="button"
+              onClick={() => setVoiceError(null)}
+              aria-label="Dismiss voice error"
+              className="text-red-300 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
         {attachError && (
           <div className="mb-2 flex items-center justify-between rounded border border-red-500/20 bg-red-500/10 px-2.5 py-1.5 text-xs text-red-300">
             <span>{attachError}</span>
@@ -1213,6 +1896,26 @@ export function ChatTester({
           <div className="flex items-center gap-1 shrink-0 pb-0.5">
             <button
               type="button"
+              onClick={toggleListening}
+              disabled={streaming || isTranscribing}
+              title={isListening ? 'Stop voice input' : 'Voice input (also wakes Anime Voice Bot)'}
+              aria-label={isListening ? 'Stop voice input' : 'Start voice input'}
+              className={`inline-flex h-10 w-10 items-center justify-center rounded-md border transition-colors disabled:opacity-40 ${
+                isListening
+                  ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-300'
+                  : 'border-[#27272F] bg-[#16161B] text-[#A1A1AA] hover:border-[#6366F1]/50 hover:text-[#FAFAFA]'
+              }`}
+            >
+              {isTranscribing ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : isListening ? (
+                <MicOff className="h-4 w-4" />
+              ) : (
+                <Mic className="h-4 w-4" />
+              )}
+            </button>
+            <button
+              type="button"
               onClick={() => photoInputRef.current?.click()}
               disabled={streaming}
               title="Attach photo / image"
@@ -1245,9 +1948,11 @@ export function ChatTester({
               }
             }}
             placeholder={
-              cloudAvailable
-                ? 'Ask a question, drop/paste a photo, or attach a file...'
-                : 'Send a prompt or file to local llama-server (Offline Local Mode)...'
+              isListening
+                ? 'Listening… speak now or click Mic to send'
+                : cloudAvailable
+                  ? 'Ask by word or voice, drop/paste a photo, or attach a file...'
+                  : 'Send words or voice to local llama-server (Offline Local Mode)...'
             }
             className="min-h-[44px] flex-1 resize-none rounded-md border border-[#27272F] bg-[#16161B] px-3 py-2 text-sm text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#6366F1] focus:outline-none"
           />
@@ -1273,10 +1978,64 @@ export function ChatTester({
           )}
         </div>
         <div className="mt-1.5 flex items-center justify-between text-[11px] text-[#71717A]">
-          <span>Enter to send · Drop or paste images/files</span>
+          <span>
+            {isListening
+              ? 'Voice capture active · Speak clearly'
+              : isTranscribing
+                ? 'Transcribing audio…'
+                : isSpeaking
+                  ? 'Avatar speaking · Click Voice Bot or Stop to interrupt'
+                  : 'Enter to send · Mic for voice · Drop or paste images/files'}
+          </span>
           <span className="font-mono tabular-nums">~{estTokens} est. tokens</span>
         </div>
       </form>
+
+      <AnimeVoiceBot
+        visible={voicePrefs.voiceModeEnabled}
+        botState={
+          (isListening
+            ? 'listening'
+            : streaming || isTranscribing
+              ? 'thinking'
+              : isSpeaking
+                ? 'speaking'
+                : 'idle') as AvatarBotState
+        }
+        roamMode={voicePrefs.roamMode}
+        mouthLevelRef={mouthLevelRef}
+        bubbleText={bubbleText}
+        interimTranscript={interimTranscript}
+        activeEngine={lastActiveEngine}
+        activeModelName={lastActiveModelName}
+        isListening={isListening}
+        isSpeaking={isSpeaking}
+        voiceMuted={voiceMuted}
+        onToggleListening={toggleListening}
+        onStopSpeaking={stopSpeaking}
+        onToggleMute={() => {
+          const next = !voiceMuted;
+          if (next) stopSpeaking();
+          setVoiceMuted(next);
+        }}
+        onSendWordPrompt={(wordText) => {
+          void sendPrompt(wordText);
+        }}
+        onCycleRoamMode={() => {
+          const nextMode: AvatarRoamMode =
+            voicePrefs.roamMode === 'walkway'
+              ? 'free'
+              : voicePrefs.roamMode === 'free'
+                ? 'pinned'
+                : 'walkway';
+          updateVoicePrefs({ roamMode: nextMode });
+        }}
+        onCloseBot={() => {
+          stopSpeaking();
+          stopListening();
+          updateVoicePrefs({ voiceModeEnabled: false });
+        }}
+      />
     </section>
   );
 }

@@ -213,3 +213,20 @@ export interface HfModelFile {
   isMmproj: boolean;
   quantLabel: string | null;
 }
+
+export type VoiceSttEngine = 'auto' | 'browser' | 'gemini';
+export type VoiceTtsEngine = 'auto' | 'browser' | 'gemini';
+export type GeminiTtsVoice = 'Kore' | 'Zephyr' | 'Puck' | 'Fenrir' | 'Charon';
+export type AvatarRoamMode = 'walkway' | 'free' | 'pinned';
+export type AvatarBotState = 'idle' | 'walking' | 'listening' | 'thinking' | 'speaking';
+
+export interface VoicePreferences {
+  voiceModeEnabled: boolean;
+  handsFreeLoop: boolean;
+  sttEngine: VoiceSttEngine;
+  ttsEngine: VoiceTtsEngine;
+  geminiVoice: GeminiTtsVoice;
+  speechRate: number;
+  roamMode: AvatarRoamMode;
+}
+

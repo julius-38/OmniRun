@@ -7,6 +7,7 @@ import { llamaManager } from './server/llamaManager';
 import { scanOllamaModels } from './server/ollamaScanner';
 import { createOpenAIRouter, isCloudAvailable } from './server/router';
 import { buildTelemetryPayload } from './server/telemetry';
+import { synthesizeSpeechWithGemini, transcribeAudioWithGemini } from './server/voice';
 
 const dev = process.env.NODE_ENV !== 'production';
 const port = Number(process.env.PORT || 3000);
@@ -192,6 +193,52 @@ async function bootstrap(): Promise<void> {
     }
     const stopped = await llamaManager.unloadModel(modelId);
     res.json({ status: stopped ? 'unloaded' : 'not_running', modelId });
+  });
+
+  app.post('/api/voice/transcribe', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as { audioBase64?: unknown; mimeType?: unknown };
+      if (typeof body?.audioBase64 !== 'string' || typeof body?.mimeType !== 'string') {
+        res.status(400).json({ error: 'audioBase64 and mimeType strings are required.' });
+        return;
+      }
+      const result = await transcribeAudioWithGemini({
+        audioBase64: body.audioBase64,
+        mimeType: body.mimeType,
+      });
+      res.json(result);
+    } catch (err) {
+      const status =
+        typeof (err as { statusCode?: number }).statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : 500;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Audio transcription failed.',
+      });
+    }
+  });
+
+  app.post('/api/voice/tts', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as { text?: unknown; voice?: unknown };
+      if (typeof body?.text !== 'string' || !body.text.trim()) {
+        res.status(400).json({ error: 'text string is required.' });
+        return;
+      }
+      const result = await synthesizeSpeechWithGemini({
+        text: body.text,
+        voice: typeof body.voice === 'string' ? body.voice : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      const status =
+        typeof (err as { statusCode?: number }).statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : 500;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Speech synthesis failed.',
+      });
+    }
   });
 
   app.use('/v1', createOpenAIRouter());
