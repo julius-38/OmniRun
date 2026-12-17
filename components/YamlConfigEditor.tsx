@@ -547,6 +547,45 @@ export function YamlConfigEditor({
                         className="rounded border border-[#27272F] bg-[#16161B] px-2 py-1 font-mono text-[11px] text-[#E4E4E7] focus:border-[#6366F1] focus:outline-none"
                       />
                     </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <input
+                        type="text"
+                        value={m.mmproj_file ?? ''}
+                        placeholder="optional mmproj.gguf (vision)"
+                        aria-label="mmproj filename"
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          applyQuickUpdate((prev) => ({
+                            ...prev,
+                            models: prev.models.map((item, i) =>
+                              i === idx
+                                ? { ...item, mmproj_file: val.trim() ? val : undefined }
+                                : item
+                            ),
+                          }));
+                        }}
+                        className="rounded border border-[#27272F] bg-[#16161B] px-2 py-1 font-mono text-[11px] text-[#E4E4E7] placeholder:text-[#52525B] focus:border-[#6366F1] focus:outline-none"
+                      />
+                      <label className="flex items-center justify-between gap-2 rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-[11px] text-[#A1A1AA]">
+                        <span>embeddings</span>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(m.embeddings)}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            applyQuickUpdate((prev) => ({
+                              ...prev,
+                              models: prev.models.map((item, i) =>
+                                i === idx
+                                  ? { ...item, embeddings: checked ? true : undefined }
+                                  : item
+                              ),
+                            }));
+                          }}
+                          className="accent-[#6366F1]"
+                        />
+                      </label>
+                    </div>
                     <div className="grid grid-cols-2 gap-2">
                       <label className="flex items-center justify-between gap-2 rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-[11px] text-[#71717A]">
                         <span>ctx</span>

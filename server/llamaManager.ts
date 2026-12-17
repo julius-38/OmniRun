@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -11,7 +12,9 @@ import type {
   ConfiguredModelState,
   OllamaModelInfo,
   OmniRunModelConfig,
+  ProcessLogEntry,
   RuntimeMode,
+  StorageBreakdown,
 } from '../lib/types';
 import { getConfig } from './config';
 import { getDiscoveredOllamaModels } from './ollamaScanner';
@@ -19,6 +22,7 @@ import { getDiscoveredOllamaModels } from './ollamaScanner';
 const OMNIRUN_MODELS_DIR = path.resolve(os.homedir(), '.omnirun', 'models');
 const PORT_MIN = 11500;
 const PORT_MAX = 11599;
+const MAX_LOG_ENTRIES = 250;
 
 interface ActiveLlamaProcess {
   modelId: string;
@@ -28,6 +32,8 @@ interface ActiveLlamaProcess {
   status: 'starting' | 'loaded';
   startedAt: string;
   modelPath: string;
+  mmprojPath?: string;
+  embeddings?: boolean;
   systemPrompt?: string;
 }
 
@@ -86,6 +92,7 @@ class LlamaManager {
   private modelErrors = new Map<string, string>();
   private downloadPromises = new Map<string, Promise<string>>();
   private loadPromises = new Map<string, Promise<ActiveProcessInfo>>();
+  private processLogs: ProcessLogEntry[] = [];
 
   constructor() {
     const detected = detectLlamaServerBinary();
@@ -100,18 +107,137 @@ class LlamaManager {
     return detected;
   }
 
-  private getSafeModelLocalPath(model: OmniRunModelConfig): string {
-    const resolved = path.resolve(OMNIRUN_MODELS_DIR, model.file);
+  private appendLog(modelId: string, stream: ProcessLogEntry['stream'], rawLine: string): void {
+    const clean = rawLine.replace(/\r/g, '').trimEnd();
+    if (!clean) return;
+    this.processLogs.push({
+      id: `log-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      modelId,
+      stream,
+      line: clean,
+    });
+    if (this.processLogs.length > MAX_LOG_ENTRIES) {
+      this.processLogs.splice(0, this.processLogs.length - MAX_LOG_ENTRIES);
+    }
+  }
+
+  public getLogs(modelId?: string): ProcessLogEntry[] {
+    if (!modelId || modelId === 'all') {
+      return [...this.processLogs];
+    }
+    return this.processLogs.filter((l) => l.modelId === modelId);
+  }
+
+  public clearLogs(): void {
+    this.processLogs = [];
+  }
+
+  private getSafeFilePath(filename: string): string {
+    const resolved = path.resolve(OMNIRUN_MODELS_DIR, filename);
     if (!resolved.startsWith(OMNIRUN_MODELS_DIR + path.sep)) {
-      throw new Error(`Unsafe model filename "${model.file}".`);
+      throw new Error(`Unsafe model filename "${filename}".`);
     }
     return resolved;
+  }
+
+  public getStorageBreakdown(): StorageBreakdown {
+    const config = getConfig();
+    const files: StorageBreakdown['files'] = [];
+    let totalBytes = 0;
+
+    if (fs.existsSync(OMNIRUN_MODELS_DIR)) {
+      try {
+        const entries = fs.readdirSync(OMNIRUN_MODELS_DIR, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isFile()) continue;
+          const full = path.resolve(OMNIRUN_MODELS_DIR, entry.name);
+          if (!full.startsWith(OMNIRUN_MODELS_DIR + path.sep)) continue;
+          const stat = fs.statSync(full);
+          totalBytes += stat.size;
+          const referencedBy = config.models
+            .filter((m) => m.file === entry.name || m.mmproj_file === entry.name)
+            .map((m) => m.id);
+          files.push({
+            name: entry.name,
+            sizeBytes: stat.size,
+            referencedBy,
+          });
+        }
+      } catch {
+        // ignore read error
+      }
+    }
+
+    files.sort((a, b) => b.sizeBytes - a.sizeBytes);
+    return {
+      modelsDir: OMNIRUN_MODELS_DIR,
+      totalBytes,
+      fileCount: files.length,
+      files,
+    };
+  }
+
+  public deleteCachedModel(modelId: string): { deletedFiles: string[]; freedBytes: number } {
+    const active = this.activeProcesses.get(modelId);
+    if (active) {
+      throw new Error(`Model "${modelId}" is currently running. Unload it before deleting cached files.`);
+    }
+    const dl = this.downloadStates.get(modelId);
+    if (dl?.status === 'downloading') {
+      throw new Error(`Model "${modelId}" is currently downloading.`);
+    }
+
+    const config = getConfig();
+    const model = config.models.find((m) => m.id === modelId);
+    if (!model) {
+      throw new Error(`Configured model "${modelId}" not found.`);
+    }
+
+    const targets = [model.file];
+    if (model.mmproj_file) {
+      const sharedWithOther = config.models.some(
+        (other) =>
+          other.id !== modelId &&
+          (other.file === model.mmproj_file || other.mmproj_file === model.mmproj_file)
+      );
+      if (!sharedWithOther) {
+        targets.push(model.mmproj_file);
+      }
+    }
+
+    const deletedFiles: string[] = [];
+    let freedBytes = 0;
+
+    for (const filename of targets) {
+      const shared = config.models.some(
+        (other) =>
+          other.id !== modelId && (other.file === filename || other.mmproj_file === filename)
+      );
+      if (shared) continue;
+
+      const filePath = this.getSafeFilePath(filename);
+      if (fs.existsSync(filePath)) {
+        const size = fs.statSync(filePath).size;
+        fs.unlinkSync(filePath);
+        freedBytes += size;
+        deletedFiles.push(filename);
+      }
+      const partPath = `${filePath}.part`;
+      if (fs.existsSync(partPath)) {
+        fs.unlinkSync(partPath);
+      }
+    }
+
+    this.modelErrors.delete(modelId);
+    this.downloadStates.delete(modelId);
+    return { deletedFiles, freedBytes };
   }
 
   public getConfiguredModelsState(): ConfiguredModelState[] {
     const config = getConfig();
     return config.models.map((m) => {
-      const localPath = this.getSafeModelLocalPath(m);
+      const localPath = this.getSafeFilePath(m.file);
       const exists = fs.existsSync(localPath);
       let sizeBytes: number | null = null;
       if (exists) {
@@ -119,6 +245,20 @@ class LlamaManager {
           sizeBytes = fs.statSync(localPath).size;
         } catch {
           sizeBytes = null;
+        }
+      }
+
+      let mmprojDownloaded = false;
+      let mmprojSizeBytes: number | null = null;
+      if (m.mmproj_file) {
+        const mmPath = this.getSafeFilePath(m.mmproj_file);
+        mmprojDownloaded = fs.existsSync(mmPath);
+        if (mmprojDownloaded) {
+          try {
+            mmprojSizeBytes = fs.statSync(mmPath).size;
+          } catch {
+            mmprojSizeBytes = null;
+          }
         }
       }
 
@@ -136,6 +276,8 @@ class LlamaManager {
         localPath,
         downloaded: exists,
         sizeBytes,
+        mmprojDownloaded,
+        mmprojSizeBytes,
         status,
         downloadProgress: dl?.progress ?? (exists ? 100 : 0),
         bytesDownloaded: dl?.bytesDownloaded ?? (sizeBytes ?? 0),
@@ -170,6 +312,8 @@ class LlamaManager {
       status: p.status,
       startedAt: p.startedAt,
       modelPath: p.modelPath,
+      ...(p.mmprojPath ? { mmprojPath: p.mmprojPath } : {}),
+      ...(p.embeddings ? { embeddings: true } : {}),
     }));
   }
 
@@ -207,80 +351,103 @@ class LlamaManager {
     throw new Error(`No free ports available in range ${PORT_MIN}-${PORT_MAX}.`);
   }
 
+  private async downloadHuggingFaceFile(
+    modelId: string,
+    repo: string,
+    filename: string
+  ): Promise<string> {
+    fs.mkdirSync(OMNIRUN_MODELS_DIR, { recursive: true });
+    const targetPath = this.getSafeFilePath(filename);
+    if (fs.existsSync(targetPath)) {
+      return targetPath;
+    }
+
+    const url = new URL(`https://huggingface.co/${repo}/resolve/main/${filename}`);
+    if (url.hostname !== 'huggingface.co') {
+      throw new Error('Only huggingface.co downloads are permitted.');
+    }
+
+    this.appendLog(modelId, 'system', `Downloading ${repo}/${filename}...`);
+    this.modelErrors.delete(modelId);
+    this.downloadStates.set(modelId, {
+      progress: 0,
+      bytesDownloaded: 0,
+      totalBytes: null,
+      status: 'downloading',
+      error: null,
+    });
+
+    const partPath = `${targetPath}.part`;
+
+    try {
+      const res = await fetch(url.toString(), { redirect: 'follow' });
+      if (!res.ok || !res.body) {
+        throw new Error(`Hugging Face download failed (${res.status} ${res.statusText}).`);
+      }
+
+      const totalHeader = res.headers.get('content-length');
+      const totalBytes = totalHeader ? Number(totalHeader) : null;
+      let bytesDownloaded = 0;
+
+      const nodeStream = Readable.fromWeb(
+        res.body as unknown as import('node:stream/web').ReadableStream
+      );
+      nodeStream.on('data', (chunk: Buffer) => {
+        bytesDownloaded += chunk.length;
+        const progress =
+          totalBytes && totalBytes > 0
+            ? Math.min(99, Math.round((bytesDownloaded / totalBytes) * 100))
+            : 0;
+        this.downloadStates.set(modelId, {
+          progress,
+          bytesDownloaded,
+          totalBytes,
+          status: 'downloading',
+          error: null,
+        });
+      });
+
+      const fileStream = fs.createWriteStream(partPath);
+      await pipeline(nodeStream, fileStream);
+      fs.renameSync(partPath, targetPath);
+
+      this.downloadStates.delete(modelId);
+      this.appendLog(modelId, 'system', `Saved ${filename} to ${targetPath}`);
+      return targetPath;
+    } catch (err) {
+      try {
+        if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+      } catch {
+        // ignore cleanup failure
+      }
+      const message = err instanceof Error ? err.message : 'Download failed.';
+      this.appendLog(modelId, 'stderr', message);
+      this.downloadStates.set(modelId, {
+        progress: 0,
+        bytesDownloaded: 0,
+        totalBytes: null,
+        status: 'error',
+        error: message,
+      });
+      throw err;
+    }
+  }
+
   public async downloadHuggingFaceModel(model: OmniRunModelConfig): Promise<string> {
     const existingPromise = this.downloadPromises.get(model.id);
     if (existingPromise) return existingPromise;
 
     const promise = (async () => {
-      fs.mkdirSync(OMNIRUN_MODELS_DIR, { recursive: true });
-      const targetPath = this.getSafeModelLocalPath(model);
-      if (fs.existsSync(targetPath)) {
-        return targetPath;
-      }
-
-      const url = new URL(`https://huggingface.co/${model.repo}/resolve/main/${model.file}`);
-      if (url.hostname !== 'huggingface.co') {
-        throw new Error('Only huggingface.co downloads are permitted.');
-      }
-
-      this.modelErrors.delete(model.id);
-      this.downloadStates.set(model.id, {
-        progress: 0,
-        bytesDownloaded: 0,
-        totalBytes: null,
-        status: 'downloading',
-        error: null,
-      });
-
-      const partPath = `${targetPath}.part`;
-
       try {
-        const res = await fetch(url.toString(), { redirect: 'follow' });
-        if (!res.ok || !res.body) {
-          throw new Error(`Hugging Face download failed (${res.status} ${res.statusText}).`);
+        const modelPath = await this.downloadHuggingFaceFile(
+          model.id,
+          model.repo,
+          model.file
+        );
+        if (model.mmproj_file) {
+          await this.downloadHuggingFaceFile(model.id, model.repo, model.mmproj_file);
         }
-
-        const totalHeader = res.headers.get('content-length');
-        const totalBytes = totalHeader ? Number(totalHeader) : null;
-        let bytesDownloaded = 0;
-
-        const nodeStream = Readable.fromWeb(res.body as unknown as import('node:stream/web').ReadableStream);
-        nodeStream.on('data', (chunk: Buffer) => {
-          bytesDownloaded += chunk.length;
-          const progress =
-            totalBytes && totalBytes > 0
-              ? Math.min(99, Math.round((bytesDownloaded / totalBytes) * 100))
-              : 0;
-          this.downloadStates.set(model.id, {
-            progress,
-            bytesDownloaded,
-            totalBytes,
-            status: 'downloading',
-            error: null,
-          });
-        });
-
-        const fileStream = fs.createWriteStream(partPath);
-        await pipeline(nodeStream, fileStream);
-        fs.renameSync(partPath, targetPath);
-
-        this.downloadStates.delete(model.id);
-        return targetPath;
-      } catch (err) {
-        try {
-          if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
-        } catch {
-          // ignore cleanup failure
-        }
-        const message = err instanceof Error ? err.message : 'Download failed.';
-        this.downloadStates.set(model.id, {
-          progress: 0,
-          bytesDownloaded: 0,
-          totalBytes: null,
-          status: 'error',
-          error: message,
-        });
-        throw err;
+        return modelPath;
       } finally {
         this.downloadPromises.delete(model.id);
       }
@@ -290,7 +457,11 @@ class LlamaManager {
     return promise;
   }
 
-  private async waitForHealth(port: number, child: ChildProcess, stderrLines: string[]): Promise<void> {
+  private async waitForHealth(
+    port: number,
+    child: ChildProcess,
+    stderrLines: string[]
+  ): Promise<void> {
     const deadline = Date.now() + 90_000;
     while (Date.now() < deadline) {
       if (child.exitCode !== null) {
@@ -330,6 +501,8 @@ class LlamaManager {
         status: existing.status,
         startedAt: existing.startedAt,
         modelPath: existing.modelPath,
+        ...(existing.mmprojPath ? { mmprojPath: existing.mmprojPath } : {}),
+        ...(existing.embeddings ? { embeddings: true } : {}),
       };
     }
 
@@ -344,15 +517,25 @@ class LlamaManager {
       const ollamaModel = getDiscoveredOllamaModels().find((m) => m.id === modelId);
 
       let modelPath = '';
+      let mmprojPath: string | undefined;
+      let embeddings = false;
       let ctxSize = 4096;
       let nGpuLayers = -1;
       let systemPrompt: string | undefined;
 
       if (hfModel) {
-        modelPath = this.getSafeModelLocalPath(hfModel);
+        modelPath = this.getSafeFilePath(hfModel.file);
         if (!fs.existsSync(modelPath)) {
           modelPath = await this.downloadHuggingFaceModel(hfModel);
         }
+        if (hfModel.mmproj_file) {
+          const mmPath = this.getSafeFilePath(hfModel.mmproj_file);
+          if (!fs.existsSync(mmPath)) {
+            await this.downloadHuggingFaceFile(hfModel.id, hfModel.repo, hfModel.mmproj_file);
+          }
+          mmprojPath = mmPath;
+        }
+        embeddings = Boolean(hfModel.embeddings);
         ctxSize = hfModel.ctx_size;
         nGpuLayers = hfModel.n_gpu_layers;
         systemPrompt = hfModel.system_prompt;
@@ -381,6 +564,18 @@ class LlamaManager {
         String(nGpuLayers),
         '--no-webui',
       ];
+      if (mmprojPath) {
+        args.push('--mmproj', mmprojPath);
+      }
+      if (embeddings) {
+        args.push('--embeddings');
+      }
+
+      this.appendLog(
+        modelId,
+        'system',
+        `Spawning llama-server on 127.0.0.1:${port}${mmprojPath ? ' (--mmproj enabled)' : ''}${embeddings ? ' (--embeddings enabled)' : ''}`
+      );
 
       const child = spawn(this.llamaServerPath!, args, {
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -391,8 +586,16 @@ class LlamaManager {
       }
 
       const stderrLines: string[] = [];
+      child.stdout?.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString('utf8').split('\n')) {
+          this.appendLog(modelId, 'stdout', line);
+        }
+      });
       child.stderr?.on('data', (chunk: Buffer) => {
         const lines = chunk.toString('utf8').split('\n').filter(Boolean);
+        for (const line of lines) {
+          this.appendLog(modelId, 'stderr', line);
+        }
         stderrLines.push(...lines);
         if (stderrLines.length > 40) stderrLines.splice(0, stderrLines.length - 40);
       });
@@ -405,11 +608,18 @@ class LlamaManager {
         status: 'starting',
         startedAt: new Date().toISOString(),
         modelPath,
+        mmprojPath,
+        embeddings,
         systemPrompt,
       };
       this.activeProcesses.set(modelId, procInfo);
 
       child.once('exit', (code, signal) => {
+        this.appendLog(
+          modelId,
+          'system',
+          `Process exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})`
+        );
         const current = this.activeProcesses.get(modelId);
         if (current && current.pid === child.pid) {
           this.activeProcesses.delete(modelId);
@@ -422,6 +632,7 @@ class LlamaManager {
       try {
         await this.waitForHealth(port, child, stderrLines);
         procInfo.status = 'loaded';
+        this.appendLog(modelId, 'system', `Health check passed on :${port} (pid=${child.pid})`);
         return {
           modelId: procInfo.modelId,
           port: procInfo.port,
@@ -429,10 +640,13 @@ class LlamaManager {
           status: procInfo.status,
           startedAt: procInfo.startedAt,
           modelPath: procInfo.modelPath,
+          ...(procInfo.mmprojPath ? { mmprojPath: procInfo.mmprojPath } : {}),
+          ...(procInfo.embeddings ? { embeddings: true } : {}),
         };
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Failed to start llama-server.';
         this.modelErrors.set(modelId, message);
+        this.appendLog(modelId, 'stderr', message);
         await this.unloadModel(modelId);
         throw err;
       } finally {
@@ -448,6 +662,7 @@ class LlamaManager {
     const proc = this.activeProcesses.get(modelId);
     if (!proc) return false;
 
+    this.appendLog(modelId, 'system', `Stopping llama-server (pid=${proc.pid})...`);
     this.activeProcesses.delete(modelId);
     await this.terminateChild(proc.process);
     return true;
@@ -517,10 +732,37 @@ class LlamaManager {
     return active;
   }
 
+  public async ensureEmbeddingModelReady(requestedModel?: string): Promise<ActiveLlamaProcess> {
+    if (this.runtimeMode !== 'local') {
+      throw new Error('llama-server is not available in Cloud Sandbox mode.');
+    }
+
+    if (requestedModel && requestedModel !== 'auto') {
+      return this.ensureModelReadyForInference(requestedModel);
+    }
+
+    for (const proc of this.activeProcesses.values()) {
+      if (proc.status === 'loaded' && proc.embeddings) return proc;
+    }
+
+    const config = getConfig();
+    const embedConfig = config.models.find((m) => m.embeddings);
+    if (embedConfig) {
+      return this.ensureModelReadyForInference(embedConfig.id);
+    }
+
+    return this.ensureModelReadyForInference();
+  }
+
   public buildLocalMessages(
     messages: ChatMessage[],
     systemPrompt?: string
-  ): Array<{ role: ChatMessage['role']; content: string | Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }> }> {
+  ): Array<{
+    role: ChatMessage['role'];
+    content:
+      | string
+      | Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }>;
+  }> {
     const normalized = messages.map((msg) => {
       if (typeof msg.content === 'string') {
         return { role: msg.role, content: msg.content };

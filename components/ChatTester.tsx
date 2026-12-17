@@ -6,10 +6,13 @@ import {
   Code2,
   Copy,
   Cpu,
+  Download,
   FileText,
+  History,
   ImagePlus,
   Loader2,
   Paperclip,
+  Plus,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -47,7 +50,18 @@ interface TranscriptMessage {
   error?: string;
 }
 
-const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MB per file
+interface SavedThread {
+  id: string;
+  title: string;
+  updatedAt: string;
+  model: string;
+  systemPrompt: string;
+  messages: TranscriptMessage[];
+}
+
+const STORAGE_KEY = 'omnirun.chat.threads.v1';
+const MAX_SAVED_THREADS = 30;
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const MAX_ATTACHMENTS = 4;
 
 const TEXT_EXTENSIONS = new Set([
@@ -87,6 +101,56 @@ function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatThreadDate(iso: string): string {
+  try {
+    return new Date(iso).toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+function persistThreadsSafe(threads: SavedThread[]): void {
+  if (typeof window === 'undefined') return;
+  const trimmed = threads.slice(0, MAX_SAVED_THREADS);
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(trimmed));
+  } catch {
+    // Strip large binary base64 payloads if quota exceeded, keeping metadata and text
+    const compact = trimmed.map((t) => ({
+      ...t,
+      messages: t.messages.map((m) => ({
+        ...m,
+        attachments: m.attachments?.map((a) => ({
+          ...a,
+          dataUrl: a.kind === 'text' ? a.dataUrl.slice(0, 4000) : '',
+        })),
+      })),
+    }));
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(compact));
+    } catch {
+      // ignore if storage completely blocked
+    }
+  }
+}
+
+function triggerDownload(filename: string, mimeType: string, content: string): void {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
 }
 
 async function readBrowserFile(file: File): Promise<ChatAttachment> {
@@ -153,6 +217,7 @@ function buildOpenAIContent(
   }
 
   for (const att of attachments) {
+    if (!att.dataUrl) continue;
     if (att.kind === 'image') {
       parts.push({
         type: 'image_url',
@@ -181,7 +246,7 @@ function buildOpenAIContent(
     }
   }
 
-  return parts;
+  return parts.length > 0 ? parts : text;
 }
 
 function CodeBlock({
@@ -247,7 +312,11 @@ export function ChatTester({
   onRequestCompleted,
 }: ChatTesterProps) {
   const [selectedModel, setSelectedModel] = useState<string>('auto');
+  const [threads, setThreads] = useState<SavedThread[]>([]);
+  const [activeThreadId, setActiveThreadId] = useState<string>('thread-initial');
   const [messages, setMessages] = useState<TranscriptMessage[]>([]);
+  const [showThreads, setShowThreads] = useState(false);
+
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [attachError, setAttachError] = useState<string | null>(null);
@@ -263,11 +332,74 @@ export function ChatTester({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const photoInputRef = useRef<HTMLInputElement>(null);
   const nextIdRef = useRef(0);
+  const hydratedRef = useRef(false);
 
   const effectiveModel =
     !cloudAvailable && (selectedModel === 'cloud' || selectedModel.startsWith('gemini-'))
       ? 'auto'
       : selectedModel;
+
+  // Hydrate saved chat threads from localStorage cleanly after mount
+  useEffect(() => {
+    let active = true;
+    Promise.resolve().then(() => {
+      if (!active || typeof window === 'undefined') return;
+      try {
+        const raw = window.localStorage.getItem(STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as SavedThread[];
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            setThreads(parsed);
+            setActiveThreadId(parsed[0].id);
+            setMessages(parsed[0].messages ?? []);
+            setSelectedModel(parsed[0].model || 'auto');
+            setSystemPrompt(parsed[0].systemPrompt || '');
+          }
+        }
+      } catch {
+        // ignore invalid localStorage
+      } finally {
+        hydratedRef.current = true;
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Persist current thread whenever messages change
+  useEffect(() => {
+    if (!hydratedRef.current) return;
+    if (messages.length === 0) return;
+
+    const firstUser = messages.find((m) => m.role === 'user');
+    const title = firstUser
+      ? firstUser.content.slice(0, 44) + (firstUser.content.length > 44 ? '...' : '')
+      : 'Untitled Thread';
+    const nowIso = new Date().toISOString();
+
+    const timer = setTimeout(() => {
+      setThreads((prev) => {
+        const existingIdx = prev.findIndex((t) => t.id === activeThreadId);
+        const updatedThread: SavedThread = {
+          id: activeThreadId,
+          title,
+          updatedAt: nowIso,
+          model: selectedModel,
+          systemPrompt,
+          messages,
+        };
+        const next =
+          existingIdx >= 0
+            ? [updatedThread, ...prev.filter((t) => t.id !== activeThreadId)]
+            : [updatedThread, ...prev];
+        persistThreadsSafe(next);
+        return next;
+      });
+    }, 150);
+
+    return () => clearTimeout(timer);
+  }, [messages, activeThreadId, selectedModel, systemPrompt]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -318,6 +450,81 @@ export function ChatTester({
       e.preventDefault();
       void addFiles(files);
     }
+  };
+
+  const startNewThread = () => {
+    if (streaming) abortRef.current?.abort();
+    nextIdRef.current += 1;
+    setActiveThreadId(`thread-${Date.now()}-${nextIdRef.current}`);
+    setMessages([]);
+    setAttachments([]);
+    setAttachError(null);
+  };
+
+  const selectThread = (thread: SavedThread) => {
+    if (streaming) abortRef.current?.abort();
+    setActiveThreadId(thread.id);
+    setMessages(thread.messages ?? []);
+    setSelectedModel(thread.model || 'auto');
+    setSystemPrompt(thread.systemPrompt || '');
+    setAttachments([]);
+    setAttachError(null);
+  };
+
+  const deleteThread = (threadId: string) => {
+    setThreads((prev) => {
+      const next = prev.filter((t) => t.id !== threadId);
+      persistThreadsSafe(next);
+      return next;
+    });
+    if (threadId === activeThreadId) {
+      startNewThread();
+    }
+  };
+
+  const exportMarkdown = () => {
+    if (messages.length === 0) return;
+    const lines: string[] = [
+      `# OmniRun Session (${effectiveModel})`,
+      `Exported: ${new Date().toISOString()}`,
+      '',
+    ];
+    if (systemPrompt.trim()) {
+      lines.push(`> System Prompt: ${systemPrompt.trim()}`, '');
+    }
+    for (const m of messages) {
+      lines.push(m.role === 'user' ? '## User' : '## Assistant');
+      if (m.attachments?.length) {
+        lines.push(
+          `Attachments: ${m.attachments.map((a) => `${a.name} (${a.mimeType})`).join(', ')}`,
+          ''
+        );
+      }
+      lines.push(m.error ? `Error: ${m.error}` : m.content, '');
+      if (m.meta) {
+        lines.push(
+          `_Engine: ${m.meta.engine.toUpperCase()} · Model: ${m.meta.model} · ${m.meta.reason} · ${m.meta.tokens_per_sec.toFixed(1)} tok/s · ${m.meta.latency_ms} ms_`,
+          ''
+        );
+      }
+    }
+    triggerDownload(`omnirun-session-${activeThreadId}.md`, 'text/markdown;charset=utf-8', lines.join('\n'));
+  };
+
+  const exportJson = () => {
+    if (messages.length === 0) return;
+    const payload = {
+      id: activeThreadId,
+      model: effectiveModel,
+      systemPrompt: systemPrompt.trim() || undefined,
+      exportedAt: new Date().toISOString(),
+      messages,
+    };
+    triggerDownload(
+      `omnirun-session-${activeThreadId}.json`,
+      'application/json;charset=utf-8',
+      JSON.stringify(payload, null, 2)
+    );
   };
 
   const sendPrompt = async (promptText?: string) => {
@@ -488,12 +695,17 @@ export function ChatTester({
       abortRef.current?.abort();
     }
     setMessages([]);
+    setThreads((prev) => {
+      const next = prev.filter((t) => t.id !== activeThreadId);
+      persistThreadsSafe(next);
+      return next;
+    });
   };
 
   const copyApiExample = async () => {
     const baseUrl =
       typeof window !== 'undefined' ? `${window.location.origin}/v1` : 'http://localhost:3000/v1';
-    const cmd = `curl ${baseUrl}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${effectiveModel}","messages":[{"role":"user","content":"Hello OmniRun"}]}'`;
+    const cmd = `curl ${baseUrl}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${effectiveModel}","messages":[{"role":"user","content":"Hello OmniRun"}]}'\n\ncurl ${baseUrl}/embeddings \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"auto","input":"Semantic search vector"}'`;
     try {
       await navigator.clipboard.writeText(cmd);
       setCopiedCurl(true);
@@ -527,14 +739,39 @@ export function ChatTester({
     >
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E1E24] px-4 py-3">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <h1 className="text-sm font-semibold text-[#FAFAFA] whitespace-nowrap">
-            Live Chat Tester
-          </h1>
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={() => setShowThreads((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded border px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              showThreads
+                ? 'border-[#6366F1]/50 bg-[#6366F1]/10 text-[#FAFAFA]'
+                : 'border-[#27272F] bg-[#16161B] text-[#A1A1AA] hover:text-[#FAFAFA]'
+            }`}
+          >
+            <History className="h-3.5 w-3.5" />
+            Threads
+            {threads.length > 0 && (
+              <span className="font-mono text-[11px] text-[#71717A] tabular-nums">
+                ({threads.length})
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={startNewThread}
+            title="Start a new chat thread"
+            className="inline-flex items-center gap-1 rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA] whitespace-nowrap shrink-0"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            New
+          </button>
+
           <button
             type="button"
             onClick={() => setShowApiSnippet((v) => !v)}
-            className={`hidden sm:inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] transition-colors whitespace-nowrap ${
+            className={`hidden md:inline-flex items-center gap-1 rounded border px-2 py-1 font-mono text-[11px] transition-colors whitespace-nowrap shrink-0 ${
               showApiSnippet
                 ? 'border-[#6366F1]/50 bg-[#6366F1]/10 text-[#FAFAFA]'
                 : 'border-[#27272F] bg-[#16161B] text-[#A1A1AA] hover:text-[#FAFAFA]'
@@ -545,7 +782,7 @@ export function ChatTester({
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           <label htmlFor="omnirun-model-select" className="sr-only">
             Target model
           </label>
@@ -553,7 +790,7 @@ export function ChatTester({
             id="omnirun-model-select"
             value={effectiveModel}
             onChange={(e) => setSelectedModel(e.target.value)}
-            className="max-w-[220px] rounded border border-[#27272F] bg-[#16161B] px-2.5 py-1.5 font-mono text-xs text-[#FAFAFA] focus:border-[#6366F1] focus:outline-none"
+            className="max-w-[195px] rounded border border-[#27272F] bg-[#16161B] px-2.5 py-1.5 font-mono text-xs text-[#FAFAFA] focus:border-[#6366F1] focus:outline-none"
           >
             <option value="auto">
               auto (Smart Router · ≤{maxLocalTokens} tok)
@@ -595,25 +832,23 @@ export function ChatTester({
             type="button"
             onClick={() => setShowSystemControls((v) => !v)}
             title="System prompt"
-            className={`inline-flex items-center gap-1 rounded border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex items-center gap-1 rounded border px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
               showSystemControls || systemPrompt.trim()
                 ? 'border-[#6366F1]/50 bg-[#6366F1]/10 text-[#FAFAFA]'
                 : 'border-[#27272F] bg-[#16161B] text-[#A1A1AA] hover:text-[#FAFAFA]'
             }`}
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
-            System
           </button>
 
           <button
             type="button"
             onClick={handleClear}
             disabled={messages.length === 0 && !streaming}
-            title="Clear conversation"
-            className="inline-flex items-center gap-1 rounded border border-[#27272F] bg-[#16161B] px-2.5 py-1.5 text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA] disabled:opacity-40 whitespace-nowrap shrink-0"
+            title="Clear current thread"
+            className="inline-flex items-center gap-1 rounded border border-[#27272F] bg-[#16161B] px-2 py-1.5 text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA] disabled:opacity-40 whitespace-nowrap shrink-0"
           >
             <Trash2 className="h-3.5 w-3.5" />
-            Clear
           </button>
         </div>
       </div>
@@ -623,7 +858,7 @@ export function ChatTester({
         <div className="border-b border-[#1E1E24] bg-[#0B0B0E] px-4 py-3">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-[#A1A1AA]">
-              OpenAI-Compatible Endpoint (use base_url ending in /v1 with any SDK)
+              OpenAI-Compatible Endpoints (/v1/chat/completions &amp; /v1/embeddings)
             </span>
             <button
               type="button"
@@ -635,7 +870,7 @@ export function ChatTester({
             </button>
           </div>
           <pre className="mt-2 overflow-x-auto rounded border border-[#1E1E24] bg-[#09090B] p-2.5 font-mono text-[11px] text-[#E4E4E7]">
-            {`POST /v1/chat/completions  |  GET /v1/models\nbaseURL: "${typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000'}/v1"   model: "${effectiveModel}"`}
+            {`POST /v1/chat/completions  |  POST /v1/embeddings  |  GET /v1/models\nbaseURL: "${typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000'}/v1"   model: "${effectiveModel}"`}
           </pre>
         </div>
       )}
@@ -657,158 +892,234 @@ export function ChatTester({
         </div>
       )}
 
-      {/* Transcript */}
-      <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
-        {messages.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center text-center px-4">
-            <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-[#27272F] bg-[#16161B] text-[#6366F1]">
-              {cloudAvailable ? <Sparkles className="h-5 w-5" /> : <Cpu className="h-5 w-5" />}
-            </div>
-            <h2 className="mt-3 text-sm font-semibold text-[#FAFAFA]">
-              Test Hybrid & Vision Inference
-            </h2>
-            <p className="mt-1 max-w-md text-xs leading-relaxed text-[#A1A1AA]">
-              {cloudAvailable
-                ? 'Attach a photo, PDF, or source file—or send text. Prompts under the token budget route locally (with cloud sandbox fallback), while complexity triggers route to reasoning models.'
-                : 'Offline Local Mode is active. 100% of requests and supported attachments route directly to your local llama-server instances.'}
-            </p>
-
-            <div className="mt-5 grid w-full max-w-lg grid-cols-1 gap-2 sm:grid-cols-2">
-              {STARTER_PROMPTS.map((item) => (
+      {/* Middle Body: Optional Saved Threads Drawer + Transcript */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {showThreads && (
+          <aside className="flex w-60 shrink-0 flex-col border-r border-[#1E1E24] bg-[#0B0B0E]">
+            <div className="flex items-center justify-between border-b border-[#1E1E24] px-3 py-2.5">
+              <span className="text-xs font-semibold text-[#FAFAFA]">Saved Sessions</span>
+              <div className="flex items-center gap-1">
                 <button
-                  key={item.label}
                   type="button"
-                  onClick={() => void sendPrompt(item.prompt)}
-                  className="rounded-md border border-[#1E1E24] bg-[#16161B] p-3 text-left transition-colors hover:border-[#6366F1]/50 hover:bg-[#1A1A22]"
+                  onClick={exportMarkdown}
+                  disabled={messages.length === 0}
+                  title="Export active thread as Markdown"
+                  className="inline-flex items-center gap-1 rounded border border-[#27272F] bg-[#16161B] px-1.5 py-0.5 font-mono text-[10px] text-[#A1A1AA] hover:text-[#FAFAFA] disabled:opacity-40"
                 >
-                  <div className="text-[11px] font-medium text-[#FAFAFA]">{item.label}</div>
-                  <div className="mt-1 line-clamp-2 text-xs text-[#A1A1AA]">{item.prompt}</div>
+                  <Download className="h-2.5 w-2.5" />
+                  .md
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={exportJson}
+                  disabled={messages.length === 0}
+                  title="Export active thread as JSON"
+                  className="inline-flex items-center gap-1 rounded border border-[#27272F] bg-[#16161B] px-1.5 py-0.5 font-mono text-[10px] text-[#A1A1AA] hover:text-[#FAFAFA] disabled:opacity-40"
+                >
+                  <Download className="h-2.5 w-2.5" />
+                  .json
+                </button>
+              </div>
             </div>
-          </div>
-        ) : (
-          messages.map((msg) => (
-            <div
-              key={msg.id}
-              className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
-            >
-              {msg.role === 'user' ? (
-                <div className="max-w-[85%] rounded-lg border border-[#27272F] bg-[#18181F] px-3.5 py-2.5 text-sm leading-relaxed text-[#FAFAFA]">
-                  {msg.attachments && msg.attachments.length > 0 && (
-                    <div className="mb-2 flex flex-wrap gap-2">
-                      {msg.attachments.map((att) =>
-                        att.kind === 'image' ? (
-                          <div
-                            key={att.id}
-                            className="overflow-hidden rounded border border-[#27272F] bg-[#09090B]"
-                          >
-                            {/* eslint-disable-next-line @next/next/no-img-element */}
-                            <img
-                              src={att.dataUrl}
-                              alt={att.name}
-                              className="max-h-40 max-w-[220px] object-contain"
-                            />
-                            <div className="px-2 py-1 font-mono text-[10px] text-[#A1A1AA] truncate max-w-[220px]">
-                              {att.name}
-                            </div>
-                          </div>
-                        ) : (
-                          <div
-                            key={att.id}
-                            className="inline-flex items-center gap-1.5 rounded border border-[#27272F] bg-[#111114] px-2.5 py-1.5 font-mono text-xs text-[#E4E4E7]"
-                          >
-                            <FileText className="h-3.5 w-3.5 text-[#6366F1] shrink-0" />
-                            <span className="truncate max-w-[180px]">{att.name}</span>
-                            <span className="text-[10px] text-[#71717A] tabular-nums">
-                              {formatFileSize(att.sizeBytes)}
-                            </span>
-                          </div>
-                        )
-                      )}
-                    </div>
-                  )}
-                  <div className="whitespace-pre-wrap">{msg.content}</div>
+
+            <div className="flex-1 divide-y divide-[#1E1E24] overflow-y-auto">
+              {threads.length === 0 ? (
+                <div className="p-4 text-center text-xs text-[#71717A]">
+                  Sent prompts automatically save here for offline recall and export.
                 </div>
               ) : (
-                <div className="w-full rounded-lg border border-[#1E1E24] bg-[#0D0D10] px-4 py-3">
-                  {msg.error ? (
-                    <div className="text-xs text-red-400">{msg.error}</div>
-                  ) : msg.content ? (
-                    <div className="text-sm leading-relaxed text-[#E4E4E7] space-y-2">
-                      <Markdown
-                        components={{
-                          pre({ children }) {
-                            return <>{children}</>;
-                          },
-                          code({ className, children }) {
-                            const isBlock = Boolean(className) || String(children).includes('\n');
-                            if (isBlock) {
-                              return <CodeBlock className={className}>{children}</CodeBlock>;
-                            }
-                            return (
-                              <code className="rounded bg-[#18181F] px-1.5 py-0.5 font-mono text-xs text-[#FAFAFA]">
-                                {children}
-                              </code>
-                            );
-                          },
-                          p({ children }) {
-                            return <p className="leading-relaxed">{children}</p>;
-                          },
-                          ul({ children }) {
-                            return <ul className="list-disc pl-5 space-y-1">{children}</ul>;
-                          },
-                          ol({ children }) {
-                            return <ol className="list-decimal pl-5 space-y-1">{children}</ol>;
-                          },
-                          h1({ children }) {
-                            return <h3 className="text-base font-semibold text-[#FAFAFA] mt-2">{children}</h3>;
-                          },
-                          h2({ children }) {
-                            return <h4 className="text-sm font-semibold text-[#FAFAFA] mt-2">{children}</h4>;
-                          },
-                          h3({ children }) {
-                            return <h5 className="text-sm font-medium text-[#FAFAFA] mt-1">{children}</h5>;
-                          },
-                        }}
+                threads.map((thread) => {
+                  const isActive = thread.id === activeThreadId;
+                  return (
+                    <div
+                      key={thread.id}
+                      className={`group flex items-start justify-between gap-2 px-3 py-2.5 transition-colors ${
+                        isActive ? 'bg-[#18181F]' : 'hover:bg-[#141418]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => selectThread(thread)}
+                        className="min-w-0 flex-1 text-left"
                       >
-                        {msg.content}
-                      </Markdown>
+                        <div className="truncate text-xs font-medium text-[#FAFAFA]">
+                          {thread.title}
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10px] text-[#71717A] tabular-nums">
+                          <span>{thread.messages.length} msgs</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="truncate">{formatThreadDate(thread.updatedAt)}</span>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteThread(thread.id)}
+                        aria-label={`Delete thread ${thread.title}`}
+                        className="rounded p-1 text-[#52525B] opacity-0 transition-opacity hover:text-red-400 group-hover:opacity-100"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
                     </div>
-                  ) : (
-                    <div className="flex items-center gap-2 text-xs text-[#71717A]">
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      Generating response...
-                    </div>
-                  )}
-
-                  {msg.meta && (
-                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#1E1E24] pt-2.5 text-[11px]">
-                      <div className="flex flex-wrap items-center gap-2 min-w-0">
-                        <span
-                          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap ${
-                            msg.meta.engine === 'local'
-                              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
-                              : 'border-sky-500/30 bg-sky-500/10 text-sky-400'
-                          }`}
-                        >
-                          {msg.meta.engine === 'local' ? 'LOCAL' : 'CLOUD'}
-                        </span>
-                        <span className="font-mono text-[#FAFAFA]">{msg.meta.model}</span>
-                        <span aria-hidden="true" className="text-[#52525B]">·</span>
-                        <span className="text-[#A1A1AA] truncate">{msg.meta.reason}</span>
-                      </div>
-
-                      <div className="font-mono text-[#A1A1AA] tabular-nums whitespace-nowrap shrink-0">
-                        {msg.meta.tokens_per_sec.toFixed(1)} tok/s · {msg.meta.latency_ms} ms
-                      </div>
-                    </div>
-                  )}
-                </div>
+                  );
+                })
               )}
             </div>
-          ))
+          </aside>
         )}
+
+        {/* Transcript */}
+        <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
+          {messages.length === 0 ? (
+            <div className="flex h-full flex-col items-center justify-center text-center px-4">
+              <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-[#27272F] bg-[#16161B] text-[#6366F1]">
+                {cloudAvailable ? <Sparkles className="h-5 w-5" /> : <Cpu className="h-5 w-5" />}
+              </div>
+              <h2 className="mt-3 text-sm font-semibold text-[#FAFAFA]">
+                Test Hybrid &amp; Vision Inference
+              </h2>
+              <p className="mt-1 max-w-md text-xs leading-relaxed text-[#A1A1AA]">
+                {cloudAvailable
+                  ? 'Attach a photo, PDF, or source file—or send text. Prompts under the token budget route locally (with cloud sandbox fallback), while complexity triggers route to reasoning models.'
+                  : 'Offline Local Mode is active. 100% of requests and supported attachments route directly to your local llama-server instances.'}
+              </p>
+
+              <div className="mt-5 grid w-full max-w-lg grid-cols-1 gap-2 sm:grid-cols-2">
+                {STARTER_PROMPTS.map((item) => (
+                  <button
+                    key={item.label}
+                    type="button"
+                    onClick={() => void sendPrompt(item.prompt)}
+                    className="rounded-md border border-[#1E1E24] bg-[#16161B] p-3 text-left transition-colors hover:border-[#6366F1]/50 hover:bg-[#1A1A22]"
+                  >
+                    <div className="text-[11px] font-medium text-[#FAFAFA]">{item.label}</div>
+                    <div className="mt-1 line-clamp-2 text-xs text-[#A1A1AA]">{item.prompt}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            messages.map((msg) => (
+              <div
+                key={msg.id}
+                className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
+              >
+                {msg.role === 'user' ? (
+                  <div className="max-w-[85%] rounded-lg border border-[#27272F] bg-[#18181F] px-3.5 py-2.5 text-sm leading-relaxed text-[#FAFAFA]">
+                    {msg.attachments && msg.attachments.length > 0 && (
+                      <div className="mb-2 flex flex-wrap gap-2">
+                        {msg.attachments.map((att) =>
+                          att.kind === 'image' && att.dataUrl ? (
+                            <div
+                              key={att.id}
+                              className="overflow-hidden rounded border border-[#27272F] bg-[#09090B]"
+                            >
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img
+                                src={att.dataUrl}
+                                alt={att.name}
+                                className="max-h-40 max-w-[220px] object-contain"
+                              />
+                              <div className="px-2 py-1 font-mono text-[10px] text-[#A1A1AA] truncate max-w-[220px]">
+                                {att.name}
+                              </div>
+                            </div>
+                          ) : (
+                            <div
+                              key={att.id}
+                              className="inline-flex items-center gap-1.5 rounded border border-[#27272F] bg-[#111114] px-2.5 py-1.5 font-mono text-xs text-[#E4E4E7]"
+                            >
+                              <FileText className="h-3.5 w-3.5 text-[#6366F1] shrink-0" />
+                              <span className="truncate max-w-[180px]">{att.name}</span>
+                              <span className="text-[10px] text-[#71717A] tabular-nums">
+                                {formatFileSize(att.sizeBytes)}
+                              </span>
+                            </div>
+                          )
+                        )}
+                      </div>
+                    )}
+                    <div className="whitespace-pre-wrap">{msg.content}</div>
+                  </div>
+                ) : (
+                  <div className="w-full rounded-lg border border-[#1E1E24] bg-[#0D0D10] px-4 py-3">
+                    {msg.error ? (
+                      <div className="text-xs text-red-400">{msg.error}</div>
+                    ) : msg.content ? (
+                      <div className="text-sm leading-relaxed text-[#E4E4E7] space-y-2">
+                        <Markdown
+                          components={{
+                            pre({ children }) {
+                              return <>{children}</>;
+                            },
+                            code({ className, children }) {
+                              const isBlock = Boolean(className) || String(children).includes('\n');
+                              if (isBlock) {
+                                return <CodeBlock className={className}>{children}</CodeBlock>;
+                              }
+                              return (
+                                <code className="rounded bg-[#18181F] px-1.5 py-0.5 font-mono text-xs text-[#FAFAFA]">
+                                  {children}
+                                </code>
+                              );
+                            },
+                            p({ children }) {
+                              return <p className="leading-relaxed">{children}</p>;
+                            },
+                            ul({ children }) {
+                              return <ul className="list-disc pl-5 space-y-1">{children}</ul>;
+                            },
+                            ol({ children }) {
+                              return <ol className="list-decimal pl-5 space-y-1">{children}</ol>;
+                            },
+                            h1({ children }) {
+                              return <h3 className="text-base font-semibold text-[#FAFAFA] mt-2">{children}</h3>;
+                            },
+                            h2({ children }) {
+                              return <h4 className="text-sm font-semibold text-[#FAFAFA] mt-2">{children}</h4>;
+                            },
+                            h3({ children }) {
+                              return <h5 className="text-sm font-medium text-[#FAFAFA] mt-1">{children}</h5>;
+                            },
+                          }}
+                        >
+                          {msg.content}
+                        </Markdown>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-2 text-xs text-[#71717A]">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Generating response...
+                      </div>
+                    )}
+
+                    {msg.meta && (
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#1E1E24] pt-2.5 text-[11px]">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <span
+                            className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap ${
+                              msg.meta.engine === 'local'
+                                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+                                : 'border-sky-500/30 bg-sky-500/10 text-sky-400'
+                            }`}
+                          >
+                            {msg.meta.engine === 'local' ? 'LOCAL' : 'CLOUD'}
+                          </span>
+                          <span className="font-mono text-[#FAFAFA]">{msg.meta.model}</span>
+                          <span aria-hidden="true" className="text-[#52525B]">·</span>
+                          <span className="text-[#A1A1AA] truncate">{msg.meta.reason}</span>
+                        </div>
+
+                        <div className="font-mono text-[#A1A1AA] tabular-nums whitespace-nowrap shrink-0">
+                          {msg.meta.tokens_per_sec.toFixed(1)} tok/s · {msg.meta.latency_ms} ms
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
       </div>
 
       {/* Composer */}

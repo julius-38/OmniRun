@@ -2,6 +2,7 @@ import cors from 'cors';
 import express, { type Request, type Response } from 'express';
 import next from 'next';
 import { ensureConfigExists, loadConfig, saveConfigFromYaml, saveConfigObject } from './server/config';
+import { listHuggingFaceRepoGgufFiles, searchHuggingFaceGgufRepos } from './server/hfSearch';
 import { llamaManager } from './server/llamaManager';
 import { scanOllamaModels } from './server/ollamaScanner';
 import { createOpenAIRouter, isCloudAvailable } from './server/router';
@@ -70,6 +71,47 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  app.get('/api/logs', (req: Request, res: Response) => {
+    const modelId = typeof req.query.modelId === 'string' ? req.query.modelId : undefined;
+    res.json({
+      runtimeMode: llamaManager.runtimeMode,
+      logs: llamaManager.getLogs(modelId),
+    });
+  });
+
+  app.delete('/api/logs', (_req: Request, res: Response) => {
+    llamaManager.clearLogs();
+    res.json({ status: 'cleared' });
+  });
+
+  app.get('/api/hf/search', async (req: Request, res: Response) => {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    try {
+      const repos = await searchHuggingFaceGgufRepos(q);
+      res.json({ repos });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Hugging Face search failed.',
+      });
+    }
+  });
+
+  app.get('/api/hf/files', async (req: Request, res: Response) => {
+    const repo = typeof req.query.repo === 'string' ? req.query.repo : '';
+    if (!repo) {
+      res.status(400).json({ error: 'Query parameter "repo" is required.' });
+      return;
+    }
+    try {
+      const files = await listHuggingFaceRepoGgufFiles(repo);
+      res.json({ repo, files });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to list repository GGUF files.',
+      });
+    }
+  });
+
   app.post('/api/models/rescan', (_req: Request, res: Response) => {
     const models = scanOllamaModels(llamaManager.runtimeMode);
     res.json({
@@ -103,6 +145,23 @@ async function bootstrap(): Promise<void> {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to download model.',
+      });
+    }
+  });
+
+  app.delete('/api/models/:id/cache', (req: Request, res: Response) => {
+    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const modelId = decodeURIComponent(rawId || '');
+    if (!modelId) {
+      res.status(400).json({ error: 'Model id is required.' });
+      return;
+    }
+    try {
+      const result = llamaManager.deleteCachedModel(modelId);
+      res.json({ status: 'deleted', modelId, ...result });
+    } catch (err) {
+      res.status(409).json({
+        error: err instanceof Error ? err.message : 'Failed to delete cached model files.',
       });
     }
   });

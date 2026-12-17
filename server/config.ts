@@ -49,6 +49,8 @@ export function serializeConfigToYaml(config: OmniRunConfig): string {
     modelsMap[m.id] = {
       repo: m.repo,
       file: m.file,
+      ...(m.mmproj_file ? { mmproj_file: m.mmproj_file } : {}),
+      ...(m.embeddings ? { embeddings: true } : {}),
       n_gpu_layers: m.n_gpu_layers,
       ctx_size: m.ctx_size,
       ...(m.system_prompt ? { system_prompt: m.system_prompt } : {}),
@@ -83,6 +85,16 @@ function validateModelEntry(id: string, raw: Record<string, unknown>): OmniRunMo
     throw new Error(`Model "${id}" has invalid GGUF filename "${file}".`);
   }
 
+  const mmprojRaw =
+    typeof raw.mmproj_file === 'string' && raw.mmproj_file.trim().length > 0
+      ? raw.mmproj_file.trim()
+      : undefined;
+  if (mmprojRaw && (!FILE_REGEX.test(mmprojRaw) || mmprojRaw.includes('..'))) {
+    throw new Error(`Model "${id}" has invalid mmproj_file "${mmprojRaw}".`);
+  }
+
+  const embeddings = typeof raw.embeddings === 'boolean' ? raw.embeddings : undefined;
+
   const nGpuLayers =
     typeof raw.n_gpu_layers === 'number' && Number.isInteger(raw.n_gpu_layers)
       ? raw.n_gpu_layers
@@ -106,6 +118,8 @@ function validateModelEntry(id: string, raw: Record<string, unknown>): OmniRunMo
     id,
     repo,
     file,
+    ...(mmprojRaw ? { mmproj_file: mmprojRaw } : {}),
+    ...(embeddings ? { embeddings: true } : {}),
     n_gpu_layers: nGpuLayers,
     ctx_size: ctxSize,
     ...(systemPrompt ? { system_prompt: systemPrompt } : {}),

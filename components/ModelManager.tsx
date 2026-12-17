@@ -6,21 +6,32 @@ import {
   ChevronUp,
   Copy,
   Download,
+  Eye,
   HardDrive,
   Loader2,
   Play,
   RefreshCw,
+  Search,
   Square,
   Terminal,
+  Trash2,
 } from 'lucide-react';
 import { useState } from 'react';
-import type { ConfiguredModelState, OllamaModelInfo, RuntimeMode } from '@/lib/types';
+import type {
+  ConfiguredModelState,
+  OllamaModelInfo,
+  RuntimeMode,
+  StorageBreakdown,
+} from '@/lib/types';
 
 interface ModelManagerProps {
   runtimeMode: RuntimeMode;
   configuredModels: ConfiguredModelState[];
   ollamaModels: OllamaModelInfo[];
+  storage: StorageBreakdown | null;
+  onBrowseHf: () => void;
   onDownloadModel: (id: string) => Promise<void>;
+  onDeleteCache: (id: string) => Promise<void>;
   onLoadModel: (id: string) => Promise<void>;
   onUnloadModel: (id: string) => Promise<void>;
   onRescanOllama: () => Promise<void>;
@@ -37,12 +48,16 @@ export function ModelManager({
   runtimeMode,
   configuredModels,
   ollamaModels,
+  storage,
+  onBrowseHf,
   onDownloadModel,
+  onDeleteCache,
   onLoadModel,
   onUnloadModel,
   onRescanOllama,
 }: ModelManagerProps) {
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [rescanning, setRescanning] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [showSetupGuide, setShowSetupGuide] = useState(false);
@@ -57,6 +72,19 @@ export function ModelManager({
       await onDownloadModel(id);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to download model.');
+    } finally {
+      setBusyIds((prev) => ({ ...prev, [id]: false }));
+    }
+  };
+
+  const handleDeleteCache = async (id: string) => {
+    setActionError(null);
+    setBusyIds((prev) => ({ ...prev, [id]: true }));
+    try {
+      await onDeleteCache(id);
+      setConfirmDeleteId(null);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to delete cache.');
     } finally {
       setBusyIds((prev) => ({ ...prev, [id]: false }));
     }
@@ -172,13 +200,32 @@ export function ModelManager({
 
       {/* Section 1: Configured GGUF Models */}
       <div className="px-4 py-3 border-b border-[#1E1E24]">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-[#FAFAFA]">
-            Configured GGUF Models
-          </h2>
-          <span className="font-mono text-xs text-[#71717A] tabular-nums">
-            {activeCount} active · {configuredModels.length} configured
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0">
+            <h2 className="text-sm font-semibold text-[#FAFAFA]">
+              Configured GGUF Models
+            </h2>
+            <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] text-[#71717A] tabular-nums">
+              <span>{activeCount} active</span>
+              <span aria-hidden="true">·</span>
+              <span>{configuredModels.length} configured</span>
+              <span aria-hidden="true">·</span>
+              <span>
+                {storage && storage.totalBytes > 0
+                  ? `${formatSize(storage.totalBytes)} cached (${storage.fileCount} files)`
+                  : '0 B cached'}
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onBrowseHf}
+            className="inline-flex items-center gap-1.5 rounded border border-[#27272F] bg-[#18181D] px-2.5 py-1.5 text-xs font-medium text-[#FAFAFA] hover:border-[#6366F1]/60 hover:bg-[#1E1E28] whitespace-nowrap shrink-0"
+          >
+            <Search className="h-3 w-3 text-[#6366F1] shrink-0" />
+            Browse HF
+          </button>
         </div>
       </div>
 
@@ -194,15 +241,28 @@ export function ModelManager({
               Boolean(busyIds[model.id]) ||
               model.status === 'downloading' ||
               model.status === 'starting';
+            const totalCachedBytes =
+              (model.sizeBytes ?? 0) + (model.mmprojSizeBytes ?? 0);
 
             return (
               <div key={model.id} className="px-4 py-3">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono text-xs font-semibold text-[#FAFAFA] truncate">
                         {model.id}
                       </span>
+                      {model.mmproj_file && (
+                        <span className="inline-flex items-center gap-1 rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-sky-300 whitespace-nowrap shrink-0">
+                          <Eye className="h-2.5 w-2.5" />
+                          vision
+                        </span>
+                      )}
+                      {model.embeddings && (
+                        <span className="rounded border border-[#27272F] bg-[#18181D] px-1.5 py-0.5 font-mono text-[10px] text-[#A1A1AA] whitespace-nowrap shrink-0">
+                          embed
+                        </span>
+                      )}
                       {isLoaded && (
                         <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-400 whitespace-nowrap shrink-0">
                           LOCAL · :{model.port}
@@ -227,7 +287,7 @@ export function ModelManager({
                       </span>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono text-[11px] tabular-nums">
-                        {model.downloaded ? formatSize(model.sizeBytes) : 'Not cached'}
+                        {model.downloaded ? formatSize(totalCachedBytes) : 'Not cached'}
                       </span>
                     </div>
                     {model.status === 'downloading' && (
@@ -244,10 +304,43 @@ export function ModelManager({
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0">
+                    {model.downloaded && !isLoaded && (
+                      confirmDeleteId === model.id ? (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteCache(model.id)}
+                            disabled={isBusy}
+                            className="rounded border border-red-500/40 bg-red-500/15 px-2 py-1 text-[11px] font-medium text-red-300 hover:bg-red-500/25 whitespace-nowrap"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-[11px] text-[#A1A1AA] hover:text-[#FAFAFA]"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(model.id)}
+                          disabled={isBusy}
+                          title="Delete cached GGUF file(s)"
+                          aria-label={`Delete cached files for ${model.id}`}
+                          className="inline-flex items-center rounded border border-[#27272F] bg-[#16161B] p-1.5 text-[#71717A] hover:border-red-500/40 hover:text-red-400 disabled:opacity-45"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )
+                    )}
+
                     {!model.downloaded && !isLoaded && (
                       <button
                         type="button"
-                        onClick={() => handleDownload(model.id)}
+                        onClick={() => void handleDownload(model.id)}
                         disabled={isSandbox || isBusy}
                         title={
                           isSandbox
@@ -263,7 +356,7 @@ export function ModelManager({
                     {isLoaded ? (
                       <button
                         type="button"
-                        onClick={() => handleUnload(model.id)}
+                        onClick={() => void handleUnload(model.id)}
                         disabled={isBusy}
                         className="inline-flex items-center gap-1.5 rounded border border-[#27272F] bg-[#18181D] px-2.5 py-1.5 text-xs font-medium text-[#FAFAFA] hover:bg-[#22222A] disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
@@ -273,7 +366,7 @@ export function ModelManager({
                     ) : (
                       <button
                         type="button"
-                        onClick={() => handleLoad(model.id)}
+                        onClick={() => void handleLoad(model.id)}
                         disabled={isSandbox || isBusy}
                         title={
                           isSandbox
@@ -369,7 +462,7 @@ export function ModelManager({
                     {isLoaded ? (
                       <button
                         type="button"
-                        onClick={() => handleUnload(model.id)}
+                        onClick={() => void handleUnload(model.id)}
                         disabled={isBusy}
                         className="inline-flex items-center gap-1.5 rounded border border-[#27272F] bg-[#18181D] px-2.5 py-1.5 text-xs font-medium text-[#FAFAFA] hover:bg-[#22222A] whitespace-nowrap shrink-0"
                       >
@@ -379,7 +472,7 @@ export function ModelManager({
                     ) : (
                       <button
                         type="button"
-                        onClick={() => handleLoad(model.id)}
+                        onClick={() => void handleLoad(model.id)}
                         disabled={isSandbox || isBusy}
                         className="inline-flex items-center gap-1.5 rounded border border-[#27272F] bg-[#18181D] px-2.5 py-1.5 text-xs font-medium text-[#FAFAFA] hover:border-[#6366F1]/60 hover:bg-[#1E1E28] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
                       >

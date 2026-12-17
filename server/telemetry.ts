@@ -149,6 +149,7 @@ export async function buildTelemetryPayload(cloudAvailable: boolean): Promise<Te
       reasoning_cloud_model: config.cloud.reasoning_model,
     },
     hardware,
+    storage: llamaManager.getStorageBreakdown(),
     activeModels: llamaManager.getActiveProcesses(),
     configuredModels: llamaManager.getConfiguredModelsState(),
     ollamaModels: llamaManager.getOllamaModelsState(),

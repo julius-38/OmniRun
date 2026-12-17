@@ -6,6 +6,8 @@ export interface OmniRunModelConfig {
   id: string;
   repo: string;
   file: string;
+  mmproj_file?: string;
+  embeddings?: boolean;
   n_gpu_layers: number;
   ctx_size: number;
   system_prompt?: string;
@@ -38,6 +40,8 @@ export interface ConfiguredModelState extends OmniRunModelConfig {
   localPath: string;
   downloaded: boolean;
   sizeBytes: number | null;
+  mmprojDownloaded: boolean;
+  mmprojSizeBytes: number | null;
   status: LocalModelStatus;
   downloadProgress: number;
   bytesDownloaded: number;
@@ -113,6 +117,27 @@ export interface ActiveProcessInfo {
   status: 'starting' | 'loaded';
   startedAt: string;
   modelPath: string;
+  mmprojPath?: string;
+  embeddings?: boolean;
+}
+
+export interface ProcessLogEntry {
+  id: string;
+  timestamp: string;
+  modelId: string;
+  stream: 'stdout' | 'stderr' | 'system';
+  line: string;
+}
+
+export interface StorageBreakdown {
+  modelsDir: string;
+  totalBytes: number;
+  fileCount: number;
+  files: Array<{
+    name: string;
+    sizeBytes: number;
+    referencedBy: string[];
+  }>;
 }
 
 export interface TelemetryPayload {
@@ -127,6 +152,7 @@ export interface TelemetryPayload {
     reasoning_cloud_model: string;
   };
   hardware: HardwareTelemetry;
+  storage: StorageBreakdown;
   activeModels: ActiveProcessInfo[];
   configuredModels: ConfiguredModelState[];
   ollamaModels: OllamaModelInfo[];
@@ -151,7 +177,7 @@ export interface ChatFilePart {
   file: {
     name: string;
     mimeType: string;
-    data: string; // base64 or utf-8 text depending on mimeType
+    data: string;
     sizeBytes?: number;
   };
 }
@@ -169,6 +195,21 @@ export interface ChatAttachment {
   mimeType: string;
   sizeBytes: number;
   kind: 'image' | 'pdf' | 'text';
-  dataUrl: string; // data:<mime>;base64,... for images/pdfs, or raw text content for text files
+  dataUrl: string;
 }
 
+export interface HfRepoSummary {
+  id: string;
+  author: string;
+  downloads: number;
+  likes: number;
+  lastModified: string;
+  tags: string[];
+}
+
+export interface HfModelFile {
+  filename: string;
+  sizeBytes: number;
+  isMmproj: boolean;
+  quantLabel: string | null;
+}

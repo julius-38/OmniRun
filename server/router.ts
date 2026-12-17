@@ -791,11 +791,248 @@ export function createOpenAIRouter(): express.Router {
           created,
           owned_by: 'google-gemini',
           omnirun_engine: 'cloud',
+        },
+        {
+          id: 'gemini-embedding-2',
+          object: 'model',
+          created,
+          owned_by: 'google-gemini',
+          omnirun_engine: 'cloud',
         }
       );
     }
 
     res.json({ object: 'list', data: models });
+  });
+
+  router.post('/embeddings', async (req: Request, res: Response) => {
+    const startTime = Date.now();
+    const body = req.body as { model?: unknown; input?: unknown };
+
+    const rawInputs: string[] = [];
+    if (typeof body?.input === 'string') {
+      if (body.input.length > 0) rawInputs.push(body.input);
+    } else if (Array.isArray(body?.input)) {
+      for (const item of body.input) {
+        if (typeof item === 'string') rawInputs.push(item);
+      }
+    }
+
+    if (rawInputs.length === 0) {
+      res.status(400).json({
+        error: {
+          message: 'Request body must include "input" as a non-empty string or array of strings.',
+          type: 'invalid_request_error',
+        },
+      });
+      return;
+    }
+
+    const requestedModel =
+      typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'auto';
+    const config = getConfig();
+    const cloudReady = isCloudAvailable();
+    const estPromptTokens = Math.ceil(
+      rawInputs.reduce((sum, s) => sum + s.length, 0) / 4
+    );
+
+    const runCloudEmbeddings = async (reason: string) => {
+      const ai = getGeminiClient();
+      if (!ai) {
+        throw new Error('Cloud embeddings unavailable: GEMINI_API_KEY is not configured.');
+      }
+      const embedRes = await ai.models.embedContent({
+        model: 'gemini-embedding-2',
+        contents: rawInputs,
+      });
+
+      const vectors = (embedRes.embeddings ?? []).map((emb, index) => ({
+        object: 'embedding' as const,
+        index,
+        embedding: emb.values ?? [],
+      }));
+
+      const latencyMs = Math.max(1, Date.now() - startTime);
+      const tokensPerSec =
+        Math.round((estPromptTokens / (latencyMs / 1000)) * 10) / 10;
+
+      const meta: OmniRunMeta = {
+        engine: 'cloud',
+        model: 'gemini-embedding-2',
+        reason,
+        latency_ms: latencyMs,
+        tokens_per_sec: tokensPerSec,
+      };
+
+      recordTelemetry({
+        id: `emb-${crypto.randomUUID().slice(0, 8)}`,
+        timestamp: new Date().toISOString(),
+        engine: 'cloud',
+        model: 'gemini-embedding-2',
+        requestedModel,
+        reason,
+        latency_ms: latencyMs,
+        tokens_per_sec: tokensPerSec,
+        promptTokens: estPromptTokens,
+        completionTokens: 0,
+        status: 'ok',
+      });
+
+      res.json({
+        object: 'list',
+        data: vectors,
+        model: 'gemini-embedding-2',
+        usage: {
+          prompt_tokens: estPromptTokens,
+          total_tokens: estPromptTokens,
+        },
+        omnirun_meta: meta,
+      });
+    };
+
+    const runLocalEmbeddings = async (targetModel: string | undefined, reason: string) => {
+      const proc = await llamaManager.ensureEmbeddingModelReady(targetModel);
+      const upstream = await fetch(`http://127.0.0.1:${proc.port}/v1/embeddings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: proc.modelId,
+          input: rawInputs.length === 1 ? rawInputs[0] : rawInputs,
+        }),
+      });
+
+      if (!upstream.ok) {
+        const errText = await upstream.text();
+        throw new Error(`llama-server embeddings error (${upstream.status}): ${errText}`);
+      }
+
+      const json = (await upstream.json()) as {
+        data?: Array<{ index?: number; embedding?: number[] }>;
+        usage?: { prompt_tokens?: number; total_tokens?: number };
+      };
+
+      const latencyMs = Math.max(1, Date.now() - startTime);
+      const promptTokens = json.usage?.prompt_tokens ?? estPromptTokens;
+      const tokensPerSec =
+        Math.round((promptTokens / (latencyMs / 1000)) * 10) / 10;
+
+      const meta: OmniRunMeta = {
+        engine: 'local',
+        model: proc.modelId,
+        reason,
+        latency_ms: latencyMs,
+        tokens_per_sec: tokensPerSec,
+      };
+
+      recordTelemetry({
+        id: `emb-${crypto.randomUUID().slice(0, 8)}`,
+        timestamp: new Date().toISOString(),
+        engine: 'local',
+        model: proc.modelId,
+        requestedModel,
+        reason,
+        latency_ms: latencyMs,
+        tokens_per_sec: tokensPerSec,
+        promptTokens,
+        completionTokens: 0,
+        status: 'ok',
+      });
+
+      res.json({
+        object: 'list',
+        data: (json.data ?? []).map((item, idx) => ({
+          object: 'embedding',
+          index: item.index ?? idx,
+          embedding: item.embedding ?? [],
+        })),
+        model: proc.modelId,
+        usage: {
+          prompt_tokens: promptTokens,
+          total_tokens: json.usage?.total_tokens ?? promptTokens,
+        },
+        omnirun_meta: meta,
+      });
+    };
+
+    try {
+      if (!cloudReady) {
+        if (llamaManager.runtimeMode !== 'local') {
+          res.status(503).json({
+            error: {
+              message:
+                'Offline Local Mode (No API Key): llama-server is not detected for local embeddings.',
+              type: 'runtime_unavailable',
+            },
+          });
+          return;
+        }
+        const target =
+          requestedModel !== 'auto' &&
+          requestedModel !== 'cloud' &&
+          !requestedModel.startsWith('gemini-')
+            ? requestedModel
+            : undefined;
+        await runLocalEmbeddings(target, 'Offline Local Mode (No API Key)');
+        return;
+      }
+
+      if (requestedModel === 'cloud' || requestedModel.startsWith('gemini-')) {
+        await runCloudEmbeddings('Explicit cloud embeddings');
+        return;
+      }
+
+      if (requestedModel === 'auto' && config.routing.default_mode === 'cloud') {
+        await runCloudEmbeddings('Configured default_mode: cloud');
+        return;
+      }
+
+      if (llamaManager.runtimeMode === 'local') {
+        try {
+          await runLocalEmbeddings(
+            requestedModel === 'auto' ? undefined : requestedModel,
+            requestedModel === 'auto'
+              ? 'Local embeddings (auto)'
+              : `Explicit local embeddings (${requestedModel})`
+          );
+          return;
+        } catch (localErr) {
+          if (requestedModel === 'auto' && config.routing.fallback_on_local_error) {
+            await runCloudEmbeddings('Cloud fallback after local embeddings error');
+            return;
+          }
+          throw localErr;
+        }
+      }
+
+      if (requestedModel === 'auto' && config.routing.fallback_on_local_error) {
+        await runCloudEmbeddings('Cloud sandbox fallback (llama-server not installed)');
+        return;
+      }
+
+      res.status(503).json({
+        error: {
+          message: 'Local embeddings unavailable in Cloud Sandbox mode.',
+          type: 'runtime_unavailable',
+        },
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Embeddings request failed.';
+      recordTelemetry({
+        id: `err-${crypto.randomUUID().slice(0, 8)}`,
+        timestamp: new Date().toISOString(),
+        engine: cloudReady ? 'cloud' : 'local',
+        model: requestedModel,
+        requestedModel,
+        reason: 'Embeddings error',
+        latency_ms: Math.max(1, Date.now() - startTime),
+        tokens_per_sec: 0,
+        promptTokens: estPromptTokens,
+        completionTokens: 0,
+        status: 'error',
+        errorMessage: errMsg,
+      });
+      res.status(500).json({ error: { message: errMsg, type: 'server_error' } });
+    }
   });
 
   router.post('/chat/completions', async (req: Request, res: Response) => {

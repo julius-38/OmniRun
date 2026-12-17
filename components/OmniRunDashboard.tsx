@@ -6,7 +6,9 @@ import type { TelemetryPayload } from '@/lib/types';
 import { ChatTester } from './ChatTester';
 import { HardwareCards } from './HardwareCards';
 import { type ActiveTab, HeaderBar } from './HeaderBar';
+import { HfModelBrowser } from './HfModelBrowser';
 import { ModelManager } from './ModelManager';
+import { ProcessLogs } from './ProcessLogs';
 import { TelemetryLog } from './TelemetryLog';
 import { YamlConfigEditor } from './YamlConfigEditor';
 
@@ -14,6 +16,7 @@ export function OmniRunDashboard() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
   const [telemetry, setTelemetry] = useState<TelemetryPayload | null>(null);
   const [telemetryError, setTelemetryError] = useState<string | null>(null);
+  const [hfBrowserOpen, setHfBrowserOpen] = useState(false);
 
   const fetchTelemetry = useCallback(async () => {
     try {
@@ -55,6 +58,17 @@ export function OmniRunDashboard() {
     await fetchTelemetry();
   };
 
+  const handleDeleteCache = async (id: string) => {
+    const res = await fetch(`/api/models/${encodeURIComponent(id)}/cache`, {
+      method: 'DELETE',
+    });
+    const data = (await res.json()) as { error?: string };
+    if (!res.ok) {
+      throw new Error(data.error || `Failed to delete cache for ${id}`);
+    }
+    await fetchTelemetry();
+  };
+
   const handleLoadModel = async (id: string) => {
     const res = await fetch(`/api/models/${encodeURIComponent(id)}/load`, {
       method: 'POST',
@@ -88,6 +102,10 @@ export function OmniRunDashboard() {
 
   const runtimeMode = telemetry?.runtimeMode ?? 'cloud-sandbox';
   const cloudAvailable = telemetry?.cloudAvailable ?? true;
+  const allLocalModelIds = [
+    ...(telemetry?.configuredModels.map((m) => m.id) ?? []),
+    ...(telemetry?.ollamaModels.map((m) => m.id) ?? []),
+  ];
 
   return (
     <div className="min-h-screen bg-[#09090B] text-[#FAFAFA]">
@@ -138,11 +156,15 @@ export function OmniRunDashboard() {
                 runtimeMode={runtimeMode}
                 configuredModels={telemetry?.configuredModels ?? []}
                 ollamaModels={telemetry?.ollamaModels ?? []}
+                storage={telemetry?.storage ?? null}
+                onBrowseHf={() => setHfBrowserOpen(true)}
                 onDownloadModel={handleDownloadModel}
+                onDeleteCache={handleDeleteCache}
                 onLoadModel={handleLoadModel}
                 onUnloadModel={handleUnloadModel}
                 onRescanOllama={handleRescanOllama}
               />
+              <ProcessLogs runtimeMode={runtimeMode} modelIds={allLocalModelIds} />
               <TelemetryLog entries={telemetry?.recentRequests ?? []} />
             </div>
           </motion.div>
@@ -160,6 +182,12 @@ export function OmniRunDashboard() {
           </motion.div>
         )}
       </main>
+
+      <HfModelBrowser
+        open={hfBrowserOpen}
+        onClose={() => setHfBrowserOpen(false)}
+        onAdded={() => void fetchTelemetry()}
+      />
     </div>
   );
 }
