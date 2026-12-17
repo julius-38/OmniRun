@@ -74,40 +74,40 @@ export function ProcessLogs({ runtimeMode, modelIds }: ProcessLogsProps) {
   };
 
   return (
-    <section className="rounded-lg border border-[#1E1E24] bg-[#111114]">
-      <div className="flex items-center justify-between gap-2 px-4 py-3">
+    <section className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+      <div className="flex items-center justify-between gap-2 px-5 py-3.5">
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
           className="flex flex-1 items-center justify-between gap-2 text-left"
         >
           <div className="flex items-center gap-2 min-w-0">
-            <Terminal className="h-3.5 w-3.5 text-[#A1A1AA] shrink-0" />
-            <h2 className="text-sm font-semibold text-[#FAFAFA] truncate">
+            <Terminal className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0" />
+            <h2 className="text-sm font-semibold text-[var(--text-primary)] truncate">
               llama-server Process Logs
             </h2>
             {logs.length > 0 && (
-              <span className="font-mono text-xs text-[#71717A] tabular-nums">
+              <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
                 {logs.length} lines
               </span>
             )}
           </div>
           {expanded ? (
-            <ChevronUp className="h-4 w-4 text-[#71717A] shrink-0" />
+            <ChevronUp className="h-4 w-4 text-[var(--text-muted)] shrink-0" />
           ) : (
-            <ChevronDown className="h-4 w-4 text-[#71717A] shrink-0" />
+            <ChevronDown className="h-4 w-4 text-[var(--text-muted)] shrink-0" />
           )}
         </button>
       </div>
 
       {expanded && (
-        <div className="border-t border-[#1E1E24]">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E1E24] bg-[#0D0D10] px-3 py-2">
+        <div className="border-t border-[var(--border-subtle)]">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-4 py-2.5">
             <select
               aria-label="Filter process logs by model"
               value={filterModel}
               onChange={(e) => setFilterModel(e.target.value)}
-              className="rounded border border-[#27272F] bg-[#16161B] px-2 py-1 font-mono text-[11px] text-[#FAFAFA] focus:border-[#6366F1] focus:outline-none"
+              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
             >
               <option value="all">All processes</option>
               {modelIds.map((id) => (
@@ -121,7 +121,7 @@ export function ProcessLogs({ runtimeMode, modelIds }: ProcessLogsProps) {
               <button
                 type="button"
                 onClick={() => setPaused((v) => !v)}
-                className="inline-flex items-center gap-1 rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-[11px] font-medium text-[#A1A1AA] hover:text-[#FAFAFA]"
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
               >
                 {paused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
                 {paused ? 'Resume' : 'Pause'}
@@ -129,7 +129,7 @@ export function ProcessLogs({ runtimeMode, modelIds }: ProcessLogsProps) {
               <button
                 type="button"
                 onClick={handleClear}
-                className="inline-flex items-center gap-1 rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-[11px] font-medium text-[#A1A1AA] hover:text-[#FAFAFA]"
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
               >
                 <Trash2 className="h-3 w-3" />
                 Clear
@@ -139,10 +139,10 @@ export function ProcessLogs({ runtimeMode, modelIds }: ProcessLogsProps) {
 
           <div
             ref={scrollRef}
-            className="h-52 overflow-y-auto bg-[#09090B] p-3 font-mono text-[11px] leading-5"
+            className="h-52 overflow-y-auto bg-[var(--bg-code)] p-3.5 font-mono text-[11px] leading-5"
           >
             {logs.length === 0 ? (
-              <div className="flex h-full items-center justify-center text-center text-[#71717A]">
+              <div className="flex h-full items-center justify-center text-center text-[var(--text-muted)]">
                 {runtimeMode === 'cloud-sandbox'
                   ? 'Process logs stream stdout/stderr here when llama-server runs locally.'
                   : 'No llama-server output yet. Load a local model to inspect startup and runtime logs.'}
@@ -150,18 +150,19 @@ export function ProcessLogs({ runtimeMode, modelIds }: ProcessLogsProps) {
             ) : (
               logs.map((entry) => (
                 <div key={entry.id} className="flex gap-2 break-all">
-                  <span className="text-[#52525B] shrink-0 tabular-nums">
+                  <span className="text-[var(--text-muted)] shrink-0 tabular-nums">
                     {formatLogTime(entry.timestamp)}
                   </span>
-                  <span className="text-[#6366F1] shrink-0">[{entry.modelId}]</span>
+                  <span className="text-[var(--accent-ink)] shrink-0">[{entry.modelId}]</span>
                   <span
-                    className={
-                      entry.stream === 'stderr'
-                        ? 'text-amber-300'
-                        : entry.stream === 'system'
-                          ? 'text-sky-400'
-                          : 'text-[#D4D4D8]'
-                    }
+                    style={{
+                      color:
+                        entry.stream === 'stderr'
+                          ? 'var(--status-warn-text)'
+                          : entry.stream === 'system'
+                            ? 'var(--status-cloud-text)'
+                            : 'var(--text-primary)',
+                    }}
                   >
                     {entry.line}
                   </span>

@@ -10,7 +10,12 @@ interface TelemetryLogProps {
 function formatTime(iso: string): string {
   try {
     const d = new Date(iso);
-    return d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    return d.toLocaleTimeString([], {
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
   } catch {
     return '--:--:--';
   }
@@ -18,54 +23,66 @@ function formatTime(iso: string): string {
 
 export function TelemetryLog({ entries }: TelemetryLogProps) {
   return (
-    <section className="rounded-lg border border-[#1E1E24] bg-[#111114]">
-      <div className="flex items-center justify-between gap-2 border-b border-[#1E1E24] px-4 py-3">
-        <h2 className="text-sm font-semibold text-[#FAFAFA]">
+    <section className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-5 py-3.5">
+        <h2 className="text-sm font-semibold text-[var(--text-primary)]">
           Routing Telemetry Log
         </h2>
-        <span className="font-mono text-xs text-[#71717A] tabular-nums">
+        <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
           Last {entries.length} / 50
         </span>
       </div>
 
       {entries.length === 0 ? (
-        <div className="flex flex-col items-center justify-center px-4 py-8 text-center">
-          <Activity className="h-4 w-4 text-[#52525B]" />
-          <p className="mt-2 text-xs text-[#A1A1AA]">No routed requests recorded yet.</p>
-          <p className="mt-0.5 text-[11px] text-[#71717A]">
-            Send a prompt in the Chat Tester or call POST /v1/chat/completions.
+        <div className="flex flex-col items-center justify-center px-5 py-9 text-center">
+          <Activity className="h-4 w-4 text-[var(--text-muted)]" />
+          <p className="mt-2 text-xs font-medium text-[var(--text-secondary)]">
+            No routed requests recorded yet.
+          </p>
+          <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+            Send a prompt in the Chat Studio or call POST /v1/chat/completions.
           </p>
         </div>
       ) : (
-        <div className="max-h-[340px] divide-y divide-[#1E1E24] overflow-y-auto">
+        <div className="max-h-[340px] divide-y divide-[var(--border-subtle)] overflow-y-auto">
           {entries.map((entry) => {
             const isLocal = entry.engine === 'local';
             return (
               <div
                 key={entry.id}
-                className="flex items-start justify-between gap-3 px-4 py-2.5 hover:bg-[#16161B] transition-colors"
+                className="flex items-start justify-between gap-3 px-5 py-3 hover:bg-[var(--bg-hover)]/50 transition-colors"
               >
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
                     <span
-                      className={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap shrink-0 ${
-                        isLocal
-                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
-                          : 'border-sky-500/30 bg-sky-500/10 text-sky-400'
-                      }`}
+                      className="inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap shrink-0"
+                      style={{
+                        backgroundColor: isLocal
+                          ? 'var(--status-local-bg)'
+                          : 'var(--status-cloud-bg)',
+                        borderColor: isLocal
+                          ? 'var(--status-local-border)'
+                          : 'var(--status-cloud-border)',
+                        color: isLocal
+                          ? 'var(--status-local-text)'
+                          : 'var(--status-cloud-text)',
+                      }}
                     >
                       {isLocal ? 'LOCAL' : 'CLOUD'}
                     </span>
-                    <span className="font-mono text-xs font-medium text-[#FAFAFA] truncate">
+                    <span className="font-mono text-xs font-medium text-[var(--text-primary)] truncate">
                       {entry.model}
                     </span>
                     {entry.status === 'error' && (
-                      <span className="font-mono text-[10px] text-red-400 shrink-0">
+                      <span
+                        className="font-mono text-[10px] font-semibold shrink-0"
+                        style={{ color: 'var(--status-err-text)' }}
+                      >
                         ERR
                       </span>
                     )}
                   </div>
-                  <div className="mt-1 truncate text-xs text-[#A1A1AA]">
+                  <div className="mt-1 truncate text-xs text-[var(--text-secondary)]">
                     {entry.status === 'error' && entry.errorMessage
                       ? entry.errorMessage
                       : entry.reason}
@@ -73,10 +90,10 @@ export function TelemetryLog({ entries }: TelemetryLogProps) {
                 </div>
 
                 <div className="shrink-0 text-right font-mono text-[11px] tabular-nums">
-                  <div className="text-[#FAFAFA]">
+                  <div className="text-[var(--text-primary)]">
                     {entry.tokens_per_sec.toFixed(1)} tok/s · {entry.latency_ms} ms
                   </div>
-                  <div className="mt-0.5 text-[#71717A]">
+                  <div className="mt-0.5 text-[var(--text-muted)]">
                     {formatTime(entry.timestamp)}
                   </div>
                 </div>

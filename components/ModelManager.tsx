@@ -142,22 +142,25 @@ export function ModelManager({
     ollamaModels.filter((m) => m.status === 'loaded').length;
 
   return (
-    <section className="rounded-lg border border-[#1E1E24] bg-[#111114]">
+    <section className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
       {isSandbox && (
-        <div className="border-b border-[#1E1E24] bg-[#141418] px-4 py-3">
-          <div className="flex items-center justify-between gap-2">
+        <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-5 py-3.5">
+          <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
-              <div className="text-xs font-medium text-amber-300">
+              <div
+                className="text-xs font-semibold"
+                style={{ color: 'var(--status-warn-text)' }}
+              >
                 Cloud Sandbox Mode — llama-server not detected
               </div>
-              <p className="mt-0.5 text-xs text-[#A1A1AA]">
+              <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
                 Local GGUF inference and Ollama blob scanning unlock automatically when running locally with llama.cpp.
               </p>
             </div>
             <button
               type="button"
               onClick={() => setShowSetupGuide((v) => !v)}
-              className="inline-flex items-center gap-1 rounded border border-[#27272F] bg-[#18181D] px-2.5 py-1 text-xs font-medium text-[#FAFAFA] hover:bg-[#222229] whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap shrink-0"
             >
               <Terminal className="h-3.5 w-3.5 shrink-0" />
               Local Setup
@@ -170,21 +173,28 @@ export function ModelManager({
           </div>
 
           {showSetupGuide && (
-            <div className="mt-3 rounded border border-[#27272F] bg-[#09090B] p-3">
+            <div className="mt-3 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-code)] p-3.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-[#A1A1AA]">
+                <span className="text-[11px] font-medium text-[var(--text-secondary)]">
                   Run locally with llama.cpp (set LLAMA_SERVER_BIN if outside PATH)
                 </span>
                 <button
                   type="button"
                   onClick={copySetupSnippet}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[#A1A1AA] hover:text-[#FAFAFA] whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap shrink-0"
                 >
-                  {copiedCmd ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                  {copiedCmd ? (
+                    <Check
+                      className="h-3 w-3"
+                      style={{ color: 'var(--status-local-text)' }}
+                    />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
                   {copiedCmd ? 'Copied' : 'Copy'}
                 </button>
               </div>
-              <pre className="mt-2 overflow-x-auto font-mono text-xs text-[#E4E4E7]">
+              <pre className="mt-2 overflow-x-auto font-mono text-xs text-[var(--text-primary)]">
                 {`# macOS / Linux (Homebrew)\nbrew install llama.cpp\n\n# Start OmniRun locally\nnpm install && npm run build && npm start`}
               </pre>
             </div>
@@ -193,19 +203,26 @@ export function ModelManager({
       )}
 
       {actionError && (
-        <div className="border-b border-red-500/20 bg-red-500/10 px-4 py-2 text-xs text-red-300">
+        <div
+          className="border-b px-5 py-2.5 text-xs"
+          style={{
+            backgroundColor: 'var(--status-err-bg)',
+            borderColor: 'var(--status-err-border)',
+            color: 'var(--status-err-text)',
+          }}
+        >
           {actionError}
         </div>
       )}
 
       {/* Section 1: Configured GGUF Models */}
-      <div className="px-4 py-3 border-b border-[#1E1E24]">
+      <div className="border-b border-[var(--border-subtle)] px-5 py-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
-            <h2 className="text-sm font-semibold text-[#FAFAFA]">
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
               Configured GGUF Models
             </h2>
-            <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] text-[#71717A] tabular-nums">
+            <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
               <span>{activeCount} active</span>
               <span aria-hidden="true">·</span>
               <span>{configuredModels.length} configured</span>
@@ -221,17 +238,17 @@ export function ModelManager({
           <button
             type="button"
             onClick={onBrowseHf}
-            className="inline-flex items-center gap-1.5 rounded border border-[#27272F] bg-[#18181D] px-2.5 py-1.5 text-xs font-medium text-[#FAFAFA] hover:border-[#6366F1]/60 hover:bg-[#1E1E28] whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent-border)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap shrink-0"
           >
-            <Search className="h-3 w-3 text-[#6366F1] shrink-0" />
+            <Search className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
             Browse HF
           </button>
         </div>
       </div>
 
-      <div className="divide-y divide-[#1E1E24]">
+      <div className="divide-y divide-[var(--border-subtle)]">
         {configuredModels.length === 0 ? (
-          <div className="px-4 py-6 text-center text-xs text-[#71717A]">
+          <div className="px-5 py-7 text-center text-xs text-[var(--text-muted)]">
             No Hugging Face GGUF models configured in omnirun.yaml.
           </div>
         ) : (
@@ -245,41 +262,64 @@ export function ModelManager({
               (model.sizeBytes ?? 0) + (model.mmprojSizeBytes ?? 0);
 
             return (
-              <div key={model.id} className="px-4 py-3">
+              <div
+                key={model.id}
+                className="px-5 py-3.5 hover:bg-[var(--bg-subtle)]/60 transition-colors"
+              >
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-xs font-semibold text-[#FAFAFA] truncate">
+                      <span className="font-mono text-xs font-semibold text-[var(--text-primary)] truncate">
                         {model.id}
                       </span>
                       {model.mmproj_file && (
-                        <span className="inline-flex items-center gap-1 rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-sky-300 whitespace-nowrap shrink-0">
+                        <span
+                          className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium whitespace-nowrap shrink-0"
+                          style={{
+                            backgroundColor: 'var(--status-cloud-bg)',
+                            borderColor: 'var(--status-cloud-border)',
+                            color: 'var(--status-cloud-text)',
+                          }}
+                        >
                           <Eye className="h-2.5 w-2.5" />
                           vision
                         </span>
                       )}
                       {model.embeddings && (
-                        <span className="rounded border border-[#27272F] bg-[#18181D] px-1.5 py-0.5 font-mono text-[10px] text-[#A1A1AA] whitespace-nowrap shrink-0">
+                        <span className="rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] whitespace-nowrap shrink-0">
                           embed
                         </span>
                       )}
                       {isLoaded && (
-                        <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-400 whitespace-nowrap shrink-0">
+                        <span
+                          className="rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap shrink-0"
+                          style={{
+                            backgroundColor: 'var(--status-local-bg)',
+                            borderColor: 'var(--status-local-border)',
+                            color: 'var(--status-local-text)',
+                          }}
+                        >
                           LOCAL · :{model.port}
                         </span>
                       )}
                       {model.status === 'starting' && (
-                        <span className="font-mono text-[11px] text-amber-300 whitespace-nowrap shrink-0">
+                        <span
+                          className="font-mono text-[11px] font-medium whitespace-nowrap shrink-0"
+                          style={{ color: 'var(--status-warn-text)' }}
+                        >
                           Starting...
                         </span>
                       )}
                       {model.status === 'downloading' && (
-                        <span className="font-mono text-[11px] text-sky-400 tabular-nums whitespace-nowrap shrink-0">
+                        <span
+                          className="font-mono text-[11px] font-medium tabular-nums whitespace-nowrap shrink-0"
+                          style={{ color: 'var(--status-cloud-text)' }}
+                        >
                           Downloading {model.downloadProgress}%
                         </span>
                       )}
                     </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#71717A]">
+                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[var(--text-muted)]">
                       <span className="truncate font-mono text-[11px]">{model.repo}</span>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono text-[11px] tabular-nums">
@@ -291,15 +331,23 @@ export function ModelManager({
                       </span>
                     </div>
                     {model.status === 'downloading' && (
-                      <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#1E1E24]">
+                      <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-hover)]">
                         <div
-                          className="h-full rounded-full bg-sky-500 transition-all duration-200"
-                          style={{ width: `${model.downloadProgress}%` }}
+                          className="h-full rounded-full transition-all duration-200"
+                          style={{
+                            width: `${model.downloadProgress}%`,
+                            backgroundColor: 'var(--status-cloud-text)',
+                          }}
                         />
                       </div>
                     )}
                     {model.error && (
-                      <div className="mt-1.5 text-xs text-red-400">{model.error}</div>
+                      <div
+                        className="mt-1.5 text-xs"
+                        style={{ color: 'var(--status-err-text)' }}
+                      >
+                        {model.error}
+                      </div>
                     )}
                   </div>
 
@@ -311,14 +359,19 @@ export function ModelManager({
                             type="button"
                             onClick={() => void handleDeleteCache(model.id)}
                             disabled={isBusy}
-                            className="rounded border border-red-500/40 bg-red-500/15 px-2 py-1 text-[11px] font-medium text-red-300 hover:bg-red-500/25 whitespace-nowrap"
+                            className="rounded-md border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap"
+                            style={{
+                              backgroundColor: 'var(--status-err-bg)',
+                              borderColor: 'var(--status-err-border)',
+                              color: 'var(--status-err-text)',
+                            }}
                           >
                             Confirm
                           </button>
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteId(null)}
-                            className="rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-[11px] text-[#A1A1AA] hover:text-[#FAFAFA]"
+                            className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                           >
                             Cancel
                           </button>
@@ -330,7 +383,7 @@ export function ModelManager({
                           disabled={isBusy}
                           title="Delete cached GGUF file(s)"
                           aria-label={`Delete cached files for ${model.id}`}
-                          className="inline-flex items-center rounded border border-[#27272F] bg-[#16161B] p-1.5 text-[#71717A] hover:border-red-500/40 hover:text-red-400 disabled:opacity-45"
+                          className="inline-flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45 transition-colors"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -347,9 +400,9 @@ export function ModelManager({
                             ? 'Available when running locally with llama-server'
                             : 'Pre-download GGUF to ~/.omnirun/models'
                         }
-                        className="inline-flex items-center gap-1 rounded border border-[#27272F] bg-[#16161B] px-2 py-1.5 text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
                       >
-                        <Download className="h-3 w-3 shrink-0" />
+                        <Download className="h-3.5 w-3.5 shrink-0" />
                       </button>
                     )}
 
@@ -358,9 +411,12 @@ export function ModelManager({
                         type="button"
                         onClick={() => void handleUnload(model.id)}
                         disabled={isBusy}
-                        className="inline-flex items-center gap-1.5 rounded border border-[#27272F] bg-[#18181D] px-2.5 py-1.5 text-xs font-medium text-[#FAFAFA] hover:bg-[#22222A] disabled:opacity-50 whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
                       >
-                        <Square className="h-3 w-3 text-red-400 shrink-0" />
+                        <Square
+                          className="h-3 w-3 shrink-0"
+                          style={{ color: 'var(--status-err-text)' }}
+                        />
                         Unload
                       </button>
                     ) : (
@@ -373,12 +429,15 @@ export function ModelManager({
                             ? 'Available when running locally with llama-server'
                             : 'Download (if needed) and start llama-server'
                         }
-                        className="inline-flex items-center gap-1.5 rounded border border-[#27272F] bg-[#18181D] px-2.5 py-1.5 text-xs font-medium text-[#FAFAFA] hover:border-[#6366F1]/60 hover:bg-[#1E1E28] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent-border)] hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
                       >
                         {isBusy ? (
                           <Loader2 className="h-3 w-3 animate-spin shrink-0" />
                         ) : (
-                          <Play className="h-3 w-3 text-emerald-400 shrink-0" />
+                          <Play
+                            className="h-3 w-3 shrink-0"
+                            style={{ color: 'var(--status-local-text)' }}
+                          />
                         )}
                         {model.status === 'downloading'
                           ? 'Downloading'
@@ -396,12 +455,12 @@ export function ModelManager({
       </div>
 
       {/* Section 2: Detected Local Models (Imported from Ollama) */}
-      <div className="flex items-center justify-between gap-2 border-t border-b border-[#1E1E24] bg-[#0E0E11] px-4 py-3">
+      <div className="flex items-center justify-between gap-2 border-t border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-5 py-3.5">
         <div className="min-w-0">
-          <h2 className="text-sm font-semibold text-[#FAFAFA] truncate">
+          <h2 className="text-sm font-semibold text-[var(--text-primary)] truncate">
             Detected Local Models (Imported from Ollama)
           </h2>
-          <p className="text-[11px] text-[#71717A]">
+          <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
             Zero-daemon SHA-256 blob discovery via native llama-server
           </p>
         </div>
@@ -409,23 +468,23 @@ export function ModelManager({
           type="button"
           onClick={handleRescan}
           disabled={rescanning}
-          className="inline-flex items-center gap-1.5 rounded border border-[#27272F] bg-[#18181D] px-2.5 py-1.5 text-xs font-medium text-[#FAFAFA] hover:bg-[#22222A] disabled:opacity-50 whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
         >
           <RefreshCw className={`h-3 w-3 shrink-0 ${rescanning ? 'animate-spin' : ''}`} />
           Rescan
         </button>
       </div>
 
-      <div className="divide-y divide-[#1E1E24]">
+      <div className="divide-y divide-[var(--border-subtle)]">
         {ollamaModels.length === 0 ? (
-          <div className="flex flex-col items-center justify-center px-4 py-6 text-center">
-            <HardDrive className="h-4 w-4 text-[#52525B]" />
-            <p className="mt-2 text-xs text-[#A1A1AA]">
+          <div className="flex flex-col items-center justify-center px-5 py-7 text-center">
+            <HardDrive className="h-4 w-4 text-[var(--text-muted)]" />
+            <p className="mt-2 text-xs font-medium text-[var(--text-secondary)]">
               {isSandbox
                 ? 'Ollama blob scanning activates in Local Mode.'
                 : 'No Ollama model blobs detected in ~/.ollama/models.'}
             </p>
-            <p className="mt-0.5 text-[11px] text-[#71717A]">
+            <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
               OmniRun reads manifests directly from disk without running the Ollama daemon.
             </p>
           </div>
@@ -435,26 +494,41 @@ export function ModelManager({
             const isBusy = Boolean(busyIds[model.id]) || model.status === 'starting';
 
             return (
-              <div key={model.id} className="px-4 py-3">
+              <div
+                key={model.id}
+                className="px-5 py-3.5 hover:bg-[var(--bg-subtle)]/60 transition-colors"
+              >
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
-                      <span className="font-mono text-xs font-semibold text-[#FAFAFA] truncate">
+                      <span className="font-mono text-xs font-semibold text-[var(--text-primary)] truncate">
                         {model.id}
                       </span>
                       {isLoaded && (
-                        <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-400 whitespace-nowrap shrink-0">
+                        <span
+                          className="rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap shrink-0"
+                          style={{
+                            backgroundColor: 'var(--status-local-bg)',
+                            borderColor: 'var(--status-local-border)',
+                            color: 'var(--status-local-text)',
+                          }}
+                        >
                           LOCAL · :{model.port}
                         </span>
                       )}
                     </div>
-                    <div className="mt-1 flex items-center gap-2 font-mono text-[11px] text-[#71717A] tabular-nums">
+                    <div className="mt-1 flex items-center gap-2 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                       <span>{formatSize(model.sizeBytes)}</span>
                       <span aria-hidden="true">·</span>
                       <span className="truncate">{model.digest.slice(0, 19)}</span>
                     </div>
                     {model.error && (
-                      <div className="mt-1 text-xs text-red-400">{model.error}</div>
+                      <div
+                        className="mt-1 text-xs"
+                        style={{ color: 'var(--status-err-text)' }}
+                      >
+                        {model.error}
+                      </div>
                     )}
                   </div>
 
@@ -464,9 +538,12 @@ export function ModelManager({
                         type="button"
                         onClick={() => void handleUnload(model.id)}
                         disabled={isBusy}
-                        className="inline-flex items-center gap-1.5 rounded border border-[#27272F] bg-[#18181D] px-2.5 py-1.5 text-xs font-medium text-[#FAFAFA] hover:bg-[#22222A] whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap shrink-0"
                       >
-                        <Square className="h-3 w-3 text-red-400 shrink-0" />
+                        <Square
+                          className="h-3 w-3 shrink-0"
+                          style={{ color: 'var(--status-err-text)' }}
+                        />
                         Unload
                       </button>
                     ) : (
@@ -474,12 +551,15 @@ export function ModelManager({
                         type="button"
                         onClick={() => void handleLoad(model.id)}
                         disabled={isSandbox || isBusy}
-                        className="inline-flex items-center gap-1.5 rounded border border-[#27272F] bg-[#18181D] px-2.5 py-1.5 text-xs font-medium text-[#FAFAFA] hover:border-[#6366F1]/60 hover:bg-[#1E1E28] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent-border)] hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
                       >
                         {isBusy ? (
                           <Loader2 className="h-3 w-3 animate-spin shrink-0" />
                         ) : (
-                          <Play className="h-3 w-3 text-emerald-400 shrink-0" />
+                          <Play
+                            className="h-3 w-3 shrink-0"
+                            style={{ color: 'var(--status-local-text)' }}
+                          />
                         )}
                         Load
                       </button>

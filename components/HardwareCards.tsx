@@ -17,11 +17,13 @@ export function HardwareCards({ hardware }: HardwareCardsProps) {
         {['CPU', 'System RAM', 'GPU VRAM'].map((label) => (
           <div
             key={label}
-            className="rounded-lg border border-[#1E1E24] bg-[#111114] p-4"
+            className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4"
           >
-            <div className="text-xs font-medium text-[#71717A]">{label}</div>
-            <div className="mt-2 h-6 w-20 animate-pulse rounded bg-[#1E1E24]" />
-            <div className="mt-2 h-1.5 w-full rounded bg-[#1E1E24]" />
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              {label}
+            </div>
+            <div className="mt-2.5 h-6 w-20 animate-pulse rounded bg-[var(--bg-hover)]" />
+            <div className="mt-3 h-1.5 w-full rounded-full bg-[var(--bg-hover)]" />
           </div>
         ))}
       </div>
@@ -35,79 +37,97 @@ export function HardwareCards({ hardware }: HardwareCardsProps) {
 
   return (
     <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-      <div className="rounded-lg border border-[#1E1E24] bg-[#111114] p-4">
+      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 transition-colors">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-medium text-[#A1A1AA]">CPU</span>
-          <span className="font-mono text-xs text-[#71717A] tabular-nums">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            CPU
+          </span>
+          <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
             {hardware.cpu.cores} cores
           </span>
         </div>
-        <div className="mt-1.5 font-mono text-xl font-semibold text-[#FAFAFA] tabular-nums">
+        <div className="mt-2 font-mono text-xl font-semibold text-[var(--text-primary)] tabular-nums">
           {hardware.cpu.usagePct.toFixed(1)}%
         </div>
-        <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[#1E1E24]">
+        <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-hover)]">
           <div
-            className="h-full rounded-full bg-[#6366F1] transition-all duration-300"
-            style={{ width: `${Math.min(100, Math.max(0, hardware.cpu.usagePct))}%` }}
+            className="h-full rounded-full transition-all duration-300"
+            style={{
+              width: `${Math.min(100, Math.max(0, hardware.cpu.usagePct))}%`,
+              backgroundColor: 'var(--accent)',
+            }}
           />
         </div>
-        <div className="mt-2 truncate font-mono text-[11px] text-[#71717A] tabular-nums">
+        <div className="mt-2.5 truncate font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
           Load {hardware.cpu.loadAvg1m.toFixed(2)}
         </div>
       </div>
 
-      <div className="rounded-lg border border-[#1E1E24] bg-[#111114] p-4">
+      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 transition-colors">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-medium text-[#A1A1AA]">System RAM</span>
-          <span className="font-mono text-xs text-[#71717A] tabular-nums">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            System RAM
+          </span>
+          <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
             {hardware.memory.usagePct.toFixed(0)}%
           </span>
         </div>
-        <div className="mt-1.5 font-mono text-xl font-semibold text-[#FAFAFA] tabular-nums">
+        <div className="mt-2 font-mono text-xl font-semibold text-[var(--text-primary)] tabular-nums">
           {formatBytesToGB(hardware.memory.usedBytes)} GB
         </div>
-        <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[#1E1E24]">
+        <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-hover)]">
           <div
-            className="h-full rounded-full bg-sky-500 transition-all duration-300"
-            style={{ width: `${Math.min(100, Math.max(0, hardware.memory.usagePct))}%` }}
+            className="h-full rounded-full transition-all duration-300"
+            style={{
+              width: `${Math.min(100, Math.max(0, hardware.memory.usagePct))}%`,
+              backgroundColor: 'var(--status-cloud-text)',
+            }}
           />
         </div>
-        <div className="mt-2 font-mono text-[11px] text-[#71717A] tabular-nums">
+        <div className="mt-2.5 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
           of {formatBytesToGB(hardware.memory.totalBytes)} GB total
         </div>
       </div>
 
-      <div className="rounded-lg border border-[#1E1E24] bg-[#111114] p-4">
+      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 transition-colors">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-medium text-[#A1A1AA]">GPU VRAM</span>
-          <span className="font-mono text-xs text-[#71717A] tabular-nums">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            GPU VRAM
+          </span>
+          <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
             {hardware.gpu.available ? `${hardware.gpu.utilizationPct}% util` : 'Fallback'}
           </span>
         </div>
         {hardware.gpu.available ? (
           <>
-            <div className="mt-1.5 font-mono text-xl font-semibold text-[#FAFAFA] tabular-nums">
+            <div className="mt-2 font-mono text-xl font-semibold text-[var(--text-primary)] tabular-nums">
               {(hardware.gpu.memoryUsedMB / 1024).toFixed(1)} GB
             </div>
-            <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[#1E1E24]">
+            <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-hover)]">
               <div
-                className="h-full rounded-full bg-emerald-500 transition-all duration-300"
-                style={{ width: `${Math.min(100, Math.max(0, gpuPct))}%` }}
+                className="h-full rounded-full transition-all duration-300"
+                style={{
+                  width: `${Math.min(100, Math.max(0, gpuPct))}%`,
+                  backgroundColor: 'var(--status-local-text)',
+                }}
               />
             </div>
-            <div className="mt-2 truncate font-mono text-[11px] text-[#71717A] tabular-nums">
+            <div className="mt-2.5 truncate font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
               {hardware.gpu.name} · {(hardware.gpu.memoryTotalMB / 1024).toFixed(1)} GB
             </div>
           </>
         ) : (
           <>
-            <div className="mt-1.5 text-base font-semibold text-[#FAFAFA]">
+            <div className="mt-2 text-base font-semibold text-[var(--text-primary)]">
               CPU / Unified
             </div>
-            <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[#1E1E24]">
-              <div className="h-full w-0 rounded-full bg-emerald-500" />
+            <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-hover)]">
+              <div
+                className="h-full w-0 rounded-full"
+                style={{ backgroundColor: 'var(--status-local-text)' }}
+              />
             </div>
-            <div className="mt-2 text-[11px] text-[#71717A]">
+            <div className="mt-2.5 text-[11px] text-[var(--text-muted)]">
               No NVIDIA GPU detected
             </div>
           </>

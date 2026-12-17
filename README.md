@@ -1,171 +1,176 @@
 # OmniRun
 
-**OmniRun** is an independent, full-stack hybrid local + cloud LLM inference engine, OpenAI-compatible API server, and control plane built with Node.js, TypeScript, Express, Next.js (App Router), React, and Tailwind CSS.
+**OmniRun** is a self-hosted, all-in-one local AI control plane: run GGUF models on your own PC with **no cloud API and no subscription**, through a full web dashboard with chat, voice, model management, and an OpenAI-compatible API server.
 
-It runs local GGUF models directly via `llama.cpp` (`llama-server`) with **zero Ollama daemon dependency**, optionally pairs with Google Gemini (`@google/genai`) for cloud reasoning, embeddings, and voice, and degrades gracefully across cloud sandboxes and 100% offline local environments.
-
----
-
-## Runtime Modes
-
-OmniRun detects its environment automatically at startup and adapts without crashing:
-
-| Mode | Condition | Behavior |
-| :--- | :--- | :--- |
-| **Local Active** | `llama-server` found on `PATH` or `LLAMA_SERVER_BIN` | Full `llama-server` process management, Hugging Face GGUF downloads, `--mmproj` vision & `--embeddings` flags, zero-daemon Ollama blob scanning, live process logs, and hardware telemetry. |
-| **Cloud Sandbox** | `llama-server` not installed | Displays setup guidance for local execution while routing chat, attachments, embeddings, and voice features to Gemini (when `GEMINI_API_KEY` is configured). |
-| **Offline Local Mode (No API Key)** | `GEMINI_API_KEY` is missing or empty | Sets `cloudAvailable: false`, disables Cloud (Gemini) selectors in the UI, locks routing to **Local Only**, and uses browser-native Web Speech for voice features. |
+It runs local GGUF models directly via **llama.cpp (`llama-server`)**, reads your existing **Ollama models without the Ollama app even running**, and works 100% offline. Cloud (Gemini) support exists but is optional — if you don't set an API key, OmniRun locks itself to Local Only mode and everything still works.
 
 ---
 
-## Core Capabilities
+## What you need to add to your PC (checklist)
 
-- **Declarative Configuration (`omnirun.yaml`)**: Auto-creates a default manifest on first boot and exposes `GET/PUT /api/config` alongside a dual-mode UI editor (Quick Controls + live-synced raw YAML).
-- **Hybrid Smart Router (`/v1/chat/completions`, `/v1/embeddings`, `/v1/models`)**:
-  - OpenAI-compatible JSON and SSE streaming endpoints.
-  - Routes `auto` requests by estimated prompt token count (`max_local_tokens`), `complexity_triggers` (`architect`, `debug`, `refactor`, `prove`, `analyze`), and `fallback_on_local_error`.
-  - Supports multimodal prompts (images, PDFs, code/text files) for both Gemini cloud models and local vision GGUFs configured with `--mmproj`.
-- **Zero-Daemon Ollama Blob Scanner (`server/ollamaScanner.ts`)**: Scans `OLLAMA_MODELS`, `~/.ollama/models`, and `/usr/share/ollama/.ollama/models`, parses `manifests/registry.ollama.ai/` manifests, and resolves `application/vnd.ollama.image.model` digests directly to `blobs/sha256-*` files so existing Ollama models run natively in `llama-server` even when Ollama is stopped or uninstalled.
-- **Hugging Face GGUF Browser & Cache Manager**: Search GGUF repositories (`GET /api/hf/search`), inspect quantizations and `--mmproj` projectors (`GET /api/hf/files`), stream downloads to `~/.omnirun/models`, view disk usage breakdowns, and delete unused cached files safely.
-- **Voice Mode & Walking Anime Bot (`AnimeVoiceBot`)**:
-  - Dedicated **Voice Bot** toggle + settings drawer in the chat toolbar and a **Microphone** button in the composer.
-  - Hybrid speech pipeline using browser `SpeechRecognition` / `speechSynthesis` offline, or `gemini-3.5-transcribe` (`/api/voice/transcribe`) and `gemini-3.8-flash-lite-tts` (`/api/voice/tts`) when `GEMINI_API_KEY` is configured.
-  - Interactive 2D articulated full-body anime canvas companion that walks along the bottom walkway (or roams freely / stays pinned / drags anywhere), reacts with speech bubbles and lip-sync, and accepts both spoken and typed prompts.
-- **Developer Control Plane**: Split workspace featuring live chat with saved `localStorage` threads (`.md`/`.json` export), hardware telemetry (`CPU`, `RAM`, `nvidia-smi` GPU), collapsible `llama-server` stdout/stderr log console, and a 50-entry request telemetry log.
+| # | Component | Required? | Where to get it |
+|---|-----------|-----------|-----------------|
+| 1 | **Node.js 20+** (includes npm) | ✅ Required | https://nodejs.org (LTS version) |
+| 2 | **llama.cpp `llama-server`** | ✅ Required for local AI | https://github.com/ggml-org/llama.cpp/releases (see install help below) |
+| 3 | **Ollama models** (any GGUFs you already have) | ⭕ Optional | https://ollama.com — OmniRun reads them straight from disk, **no Ollama daemon needed** |
+| 4 | **Gemini API key** | ❌ Not needed | Only if you *want* cloud fallback. Leave empty = 100% offline |
+
+**Nothing else.** Voice mode uses your browser's built-in speech engine (no downloads), and hardware detection is automatic — OmniRun detects your CPU, RAM, and GPU by itself.
 
 ---
 
-## Quick Start
+## Hardware guide
 
-### 1. Prerequisites
+| Your PC | What you can run |
+|---------|-------------------|
+| No GPU (CPU only) | 0.5B–3B models run fine, larger ones run slowly |
+| 6–8 GB VRAM | 7–8B models at Q4 (~5 GB files) |
+| 12 GB VRAM (e.g. RTX 4070 Ti) | 12–14B models at Q5 (~9 GB files) |
+| 16–24 GB VRAM | 24–35B models at Q4 |
 
-- **Node.js 20+** and `npm`
-- **Optional (for Local Mode)**: Install [`llama.cpp`](https://github.com/ggml-org/llama.cpp) so `llama-server` is available on your `PATH` (or set `LLAMA_SERVER_BIN`):
-  - **macOS (Homebrew)**: `brew install llama.cpp`
-  - **Linux / Windows**: Download prebuilt binaries from `llama.cpp` releases or build from source and add `llama-server` to `PATH`.
+- **RAM:** 16 GB recommended (8 GB minimum)
+- **Disk:** models are 1–40 GB each, so keep free space on an SSD
+- **CPU:** any modern x86-64 with AVX2
 
-### 2. Install & Configure
+---
+
+## Installing llama-server (the only real "install")
+
+llama.cpp publishes ready-to-run binaries. Pick the one matching your system:
+
+1. Go to https://github.com/ggml-org/llama.cpp/releases
+2. Download the archive for your platform:
+   - **Windows + NVIDIA GPU:** `llama-<version>-bin-win-cuda-x64.zip`
+   - **Windows, CPU only:** `llama-<version>-bin-win-cpu-x64.zip`
+   - **macOS:** `llama-<version>-bin-macos-arm64.zip` (Apple Silicon)
+   - **Linux:** the `linux` build matching your GPU/CPU
+3. Extract it anywhere (e.g. `C:\llama` or `~/llama`)
+4. **Either** add the extracted folder to your PATH, **or** tell OmniRun where it is with `LLAMA_SERVER_BIN` (shown below)
+
+> Tip: if you already run **Ollama**, a llama-server binary is often already on your disk from other tools — OmniRun can point at any `llama-server` executable.
+
+---
+
+## Quick start
 
 ```bash
 npm install
-cp .env.example .env
-```
-
-Edit `.env` as needed:
-
-```dotenv
-# Optional: Enables Gemini cloud routing, embeddings, transcription, and TTS.
-# Leave empty to run strictly in Offline Local Mode.
-GEMINI_API_KEY=""
-
-# Optional: Explicit path to the llama-server binary if not on PATH.
-LLAMA_SERVER_BIN=""
-
-# Optional: Custom path to existing Ollama model storage.
-OLLAMA_MODELS=""
-
-# Optional: Server port (defaults to 3000).
-PORT=3000
-```
-
-### 3. Run the Server
-
-Development mode (unified Express + Next.js server):
-
-```bash
-npm run dev
-```
-
-Production build and start:
-
-```bash
 npm run build
-npm start
 ```
 
-Open `http://localhost:3000` in your browser.
+> **Note for npm 11+ users:** after `npm install`, approve the two native helper packages (one-time):
+> ```bash
+> npm install-scripts approve esbuild @tailwindcss/oxide
+> npm install
+> ```
+
+### Windows — create `Start OmniRun.bat` next to package.json
+
+Environment variables are **not** read from a `.env` file — set them in the launcher:
+
+```bat
+@echo off
+cd /d "%~dp0"
+set "GEMINI_API_KEY="
+set "LLAMA_SERVER_BIN=C:\llama\llama-server.exe"
+set "OLLAMA_MODELS=C:\Users\%USERNAME%\.ollama\models"
+set "PORT=3000"
+set "NODE_ENV=production"
+npx tsx server.ts
+```
+
+- Set `LLAMA_SERVER_BIN` to your extracted `llama-server.exe`
+- Set `OLLAMA_MODELS` only if your models live in a custom folder (like `D:\MyModels`)
+- Keep `GEMINI_API_KEY` **empty** to stay 100% local
+
+Then double-click the `.bat`. Open **http://localhost:3000**.
+
+### macOS / Linux
+
+```bash
+export LLAMA_SERVER_BIN=~/llama/llama-server   # path to your binary
+export NODE_ENV=production
+npx tsx server.ts
+```
+
+Open **http://localhost:3000**.
+
+> Dev mode (no build step, slower pages): `npm run dev`
 
 ---
 
-## OpenAI-Compatible Usage
+## Runtime modes (automatic)
 
-Point any OpenAI SDK client or `curl` command at `http://localhost:3000/v1`:
+| Mode | Condition | Behavior |
+|------|-----------|----------|
+| **Local Active** | `llama-server` found (PATH or `LLAMA_SERVER_BIN`) | Full local inference, Ollama blob scanning, HF model browser, telemetry |
+| **Offline Local (no API key)** | `GEMINI_API_KEY` empty | Cloud features disabled, routing locked to Local Only, browser voice |
+| **Cloud Sandbox** | no `llama-server` installed | Chat/voice route to Gemini if you set a key; otherwise shows setup help |
+
+You should land in **Local Active + Offline** — the fully private combo.
+
+## Using your Ollama models (zero daemon)
+
+OmniRun scans your Ollama model storage and runs the GGUF blobs directly in llama-server — **Ollama can be closed or uninstalled**. Default scan locations:
+
+- `~/.ollama/models` (Windows: `C:\Users\<you>\.ollama\models`)
+- anywhere you point `OLLAMA_MODELS`
+
+All discovered models appear in the UI and in `/v1/models` as `ollama/<name>:<tag>`.
+
+## Voice mode
+
+Works out of the box with **zero extra installs**:
+
+- Microphone → your browser's speech recognition → OmniRun
+- OmniRun → your browser's speech synthesis → speakers
+- Includes the animated walking anime companion with lip-sync
+
+(Optional: set `GEMINI_API_KEY` to swap in cloud-grade transcription/TTS.)
+
+## OpenAI-compatible API
+
+Point any OpenAI SDK or tool at `http://localhost:3000/v1`:
 
 ```bash
-# Hybrid Smart-Routed Chat Completion
 curl http://localhost:3000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{
-    "model": "auto",
-    "messages": [
-      { "role": "user", "content": "Explain KV caching in transformer inference." }
-    ],
-    "stream": true
-  }'
+  -d '{"model":"auto","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
 
-# Embeddings (local llama-server --embeddings or gemini-embedding-2)
-curl http://localhost:3000/v1/embeddings \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "auto",
-    "input": "OmniRun hybrid inference"
-  }'
-
-# List Available Local, Ollama Blob, and Cloud Models
 curl http://localhost:3000/v1/models
 ```
 
----
+## Configuration (`omnirun.yaml`)
 
-## Manifest Reference (`omnirun.yaml`)
-
-OmniRun generates a default `omnirun.yaml` on startup if one does not exist:
+Auto-created on first boot; edit it live from the UI (Quick Controls or raw YAML). Per-model options include `n_gpu_layers`, `ctx_size`, `system_prompt`, `mmproj_file` (vision), and `embeddings: true` for embedding models.
 
 ```yaml
 routing:
   default_mode: auto          # auto | local | cloud
   max_local_tokens: 4096
-  complexity_triggers:
-    - architect
-    - debug
-    - refactor
-    - prove
-    - analyze
   fallback_on_local_error: true
-cloud:
-  default_model: gemini-2.5-flash
-  reasoning_model: gemini-2.5-pro
-  temperature: 0.7
 models:
   local-fast:
     repo: bartowski/Llama-3.2-3B-Instruct-GGUF
     file: Llama-3.2-3B-Instruct-Q4_K_M.gguf
     n_gpu_layers: -1
     ctx_size: 4096
-    system_prompt: You are a fast, concise local AI assistant.
-  local-coder:
-    repo: Qwen/Qwen2.5-Coder-7B-Instruct-GGUF
-    file: qwen2.5-coder-7b-instruct-q4_k_m.gguf
-    n_gpu_layers: -1
-    ctx_size: 8192
-    system_prompt: You are an expert software engineer and systems architect.
 ```
 
-Optional per-model fields in `omnirun.yaml`:
-- `mmproj_file`: Multimodal vision projector `.gguf` filename in the same Hugging Face repository (passed to `llama-server --mmproj`).
-- `embeddings`: Set `true` to launch `llama-server` with `--embeddings` for local `/v1/embeddings` requests.
+## Troubleshooting
 
----
+- **"Cloud Sandbox mode"** → `llama-server` wasn't found. Check `LLAMA_SERVER_BIN` points to the real `llama-server(.exe)` file.
+- **CSS missing / styles broken** → the tailwind native package didn't install. Run `npm install-scripts approve @tailwindcss/oxide` then `npm install`.
+- **`npx tsx` fails to start** → approve esbuild: `npm install-scripts approve esbuild`, then `npm install`.
+- **Ollama models not listed** → set `OLLAMA_MODELS` to the folder that contains `manifests/` and `blobs/`.
+- **Port already in use** → change `PORT` (e.g. 3001).
 
-## Project Structure
+## Project structure
 
-- `server.ts` — Express server entry point unifying control plane routes, `/v1/*` OpenAI routes, Next.js App Router handling, and `SIGINT`/`SIGTERM` child process cleanup.
-- `server/config.ts` — `omnirun.yaml` schema validation, normalization, and live read/write persistence.
-- `server/llamaManager.ts` — `llama-server` detection, Hugging Face `.gguf`/`--mmproj` streaming downloads, port allocation (`11500–11599`), process lifecycle, log ring buffer, and cache cleanup.
-- `server/ollamaScanner.ts` — Zero-daemon Ollama manifest & `sha256-*` GGUF blob resolver.
-- `server/hfSearch.ts` — Hugging Face Hub GGUF repository search and quantization file inspector.
-- `server/router.ts` — OpenAI-compatible `/v1/chat/completions`, `/v1/embeddings`, and `/v1/models` smart router.
-- `server/telemetry.ts` — Live CPU, memory, `nvidia-smi` GPU, disk storage, and request telemetry ring buffer.
-- `server/voice.ts` — Server-side Gemini audio transcription and WAV speech synthesis (`v1beta`).
-- `components/` — React dashboard modules (`OmniRunDashboard`, `ChatTester`, `AnimeVoiceBot`, `HardwareCards`, `ModelManager`, `HfModelBrowser`, `ProcessLogs`, `TelemetryLog`, `YamlConfigEditor`, `HeaderBar`).
-- `lib/` — Shared TypeScript types (`lib/types.ts`) and browser voice/speech utilities (`lib/voice.ts`).
+- `server.ts` — Express entry: control plane + OpenAI `/v1` routes + Next.js
+- `server/llamaManager.ts` — llama-server process lifecycle, HF downloads
+- `server/ollamaScanner.ts` — zero-daemon Ollama blob resolver
+- `server/router.ts` — smart hybrid router
+- `server/telemetry.ts` — CPU / RAM / GPU / disk telemetry
+- `server/voice.ts`, `lib/voice.ts` — voice pipeline
+- `components/` — dashboard, chat, anime bot, model & config UIs

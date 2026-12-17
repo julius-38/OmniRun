@@ -14,6 +14,7 @@ import {
   Loader2,
   Mic,
   MicOff,
+  PanelLeftClose,
   Paperclip,
   Plus,
   SlidersHorizontal,
@@ -63,6 +64,9 @@ interface ChatTesterProps {
   defaultCloudModel: string;
   reasoningCloudModel: string;
   maxLocalTokens: number;
+  threadsOpen: boolean;
+  onThreadsOpenChange: (open: boolean) => void;
+  focusCollapseSignal: number;
   onRequestCompleted: () => void;
 }
 
@@ -296,19 +300,23 @@ function CodeBlock({
   };
 
   return (
-    <div className="my-2.5 overflow-hidden rounded-md border border-[#27272F] bg-[#09090B]">
-      <div className="flex items-center justify-between border-b border-[#1E1E24] px-3 py-1.5 text-[11px] text-[#71717A]">
+    <div className="my-3 overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-code)]">
+      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3.5 py-2 text-[11px] text-[var(--text-muted)]">
         <span className="font-mono">{lang || 'code'}</span>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 text-[#A1A1AA] hover:text-[#FAFAFA]"
+          className="inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
         >
-          {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+          {copied ? (
+            <Check className="h-3 w-3" style={{ color: 'var(--status-local-text)' }} />
+          ) : (
+            <Copy className="h-3 w-3" />
+          )}
           {copied ? 'Copied' : 'Copy'}
         </button>
       </div>
-      <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed text-[#E4E4E7]">
+      <pre className="overflow-x-auto p-3.5 font-mono text-xs leading-relaxed text-[var(--text-primary)]">
         <code>{text}</code>
       </pre>
     </div>
@@ -334,13 +342,15 @@ export function ChatTester({
   defaultCloudModel,
   reasoningCloudModel,
   maxLocalTokens,
+  threadsOpen,
+  onThreadsOpenChange,
+  focusCollapseSignal,
   onRequestCompleted,
 }: ChatTesterProps) {
   const [selectedModel, setSelectedModel] = useState<string>('auto');
   const [threads, setThreads] = useState<SavedThread[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string>('thread-initial');
   const [messages, setMessages] = useState<TranscriptMessage[]>([]);
-  const [showThreads, setShowThreads] = useState(false);
 
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
@@ -364,6 +374,21 @@ export function ChatTester({
   const [bubbleText, setBubbleText] = useState('');
   const [lastActiveEngine, setLastActiveEngine] = useState<'local' | 'cloud' | null>(null);
   const [lastActiveModelName, setLastActiveModelName] = useState<string | null>(null);
+
+  // Close secondary chat drawers cleanly when Focus Mode is triggered
+  useEffect(() => {
+    if (focusCollapseSignal <= 0) return;
+    let active = true;
+    Promise.resolve().then(() => {
+      if (!active) return;
+      setShowVoiceSettings(false);
+      setShowSystemControls(false);
+      setShowApiSnippet(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [focusCollapseSignal]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -1283,26 +1308,28 @@ export function ChatTester({
           void addFiles(e.dataTransfer.files);
         }
       }}
-      className={`relative flex h-[calc(100vh-8.5rem)] min-h-[580px] flex-col rounded-lg border bg-[#111114] transition-colors ${
-        isDragging ? 'border-[#6366F1]' : 'border-[#1E1E24]'
+      className={`relative flex h-[calc(100vh-8.25rem)] min-h-[600px] flex-col overflow-hidden rounded-xl border bg-[var(--bg-surface)] transition-colors duration-200 ${
+        isDragging ? 'border-[var(--accent)]' : 'border-[var(--border-subtle)]'
       }`}
     >
-      {/* Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E1E24] px-4 py-3">
+      {/* Executive Chat Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border-subtle)] px-5 py-3.5">
         <div className="flex items-center gap-2 min-w-0">
           <button
             type="button"
-            onClick={() => setShowThreads((v) => !v)}
-            className={`inline-flex items-center gap-1.5 rounded border px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-              showThreads
-                ? 'border-[#6366F1]/50 bg-[#6366F1]/10 text-[#FAFAFA]'
-                : 'border-[#27272F] bg-[#16161B] text-[#A1A1AA] hover:text-[#FAFAFA]'
+            onClick={() => onThreadsOpenChange(!threadsOpen)}
+            aria-pressed={threadsOpen}
+            title={threadsOpen ? 'Close saved threads sidebar' : 'Open saved threads sidebar'}
+            className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              threadsOpen
+                ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
             }`}
           >
             <History className="h-3.5 w-3.5" />
             Threads
             {threads.length > 0 && (
-              <span className="font-mono text-[11px] text-[#71717A] tabular-nums">
+              <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                 ({threads.length})
               </span>
             )}
@@ -1312,7 +1339,7 @@ export function ChatTester({
             type="button"
             onClick={startNewThread}
             title="Start a new chat thread"
-            className="inline-flex items-center gap-1 rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA] whitespace-nowrap shrink-0"
+            className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] whitespace-nowrap shrink-0"
           >
             <Plus className="h-3.5 w-3.5" />
             New
@@ -1321,10 +1348,10 @@ export function ChatTester({
           <button
             type="button"
             onClick={() => setShowApiSnippet((v) => !v)}
-            className={`hidden md:inline-flex items-center gap-1 rounded border px-2 py-1 font-mono text-[11px] transition-colors whitespace-nowrap shrink-0 ${
+            className={`hidden md:inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 font-mono text-[11px] transition-colors whitespace-nowrap shrink-0 ${
               showApiSnippet
-                ? 'border-[#6366F1]/50 bg-[#6366F1]/10 text-[#FAFAFA]'
-                : 'border-[#27272F] bg-[#16161B] text-[#A1A1AA] hover:text-[#FAFAFA]'
+                ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
             }`}
           >
             <Code2 className="h-3 w-3" />
@@ -1340,7 +1367,7 @@ export function ChatTester({
             id="omnirun-model-select"
             value={effectiveModel}
             onChange={(e) => setSelectedModel(e.target.value)}
-            className="max-w-[195px] rounded border border-[#27272F] bg-[#16161B] px-2.5 py-1.5 font-mono text-xs text-[#FAFAFA] focus:border-[#6366F1] focus:outline-none"
+            className="h-8 max-w-[210px] rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
           >
             <option value="auto">
               auto (Smart Router · ≤{maxLocalTokens} tok)
@@ -1389,10 +1416,10 @@ export function ChatTester({
               updateVoicePrefs({ voiceModeEnabled: nextEnabled });
             }}
             title="Toggle Voice Mode & Walking Anime Avatar Bot"
-            className={`inline-flex items-center gap-1.5 rounded border px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
               voicePrefs.voiceModeEnabled
-                ? 'border-[#6366F1]/60 bg-[#6366F1]/15 text-[#FAFAFA]'
-                : 'border-[#27272F] bg-[#16161B] text-[#A1A1AA] hover:text-[#FAFAFA]'
+                ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
             }`}
           >
             <AudioLines className="h-3.5 w-3.5" />
@@ -1404,10 +1431,10 @@ export function ChatTester({
             onClick={() => setShowVoiceSettings((v) => !v)}
             title="Voice & Avatar Settings"
             aria-label="Voice and avatar settings"
-            className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border text-xs font-medium transition-colors shrink-0 ${
               showVoiceSettings
-                ? 'border-[#6366F1]/50 bg-[#6366F1]/10 text-[#FAFAFA]'
-                : 'border-[#27272F] bg-[#16161B] text-[#A1A1AA] hover:text-[#FAFAFA]'
+                ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
             }`}
           >
             <Volume2 className="h-3.5 w-3.5" />
@@ -1417,10 +1444,11 @@ export function ChatTester({
             type="button"
             onClick={() => setShowSystemControls((v) => !v)}
             title="System prompt"
-            className={`inline-flex items-center gap-1 rounded border px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            aria-label="System prompt settings"
+            className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border text-xs font-medium transition-colors shrink-0 ${
               showSystemControls || systemPrompt.trim()
-                ? 'border-[#6366F1]/50 bg-[#6366F1]/10 text-[#FAFAFA]'
-                : 'border-[#27272F] bg-[#16161B] text-[#A1A1AA] hover:text-[#FAFAFA]'
+                ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
             }`}
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
@@ -1431,7 +1459,8 @@ export function ChatTester({
             onClick={handleClear}
             disabled={messages.length === 0 && !streaming}
             title="Clear current thread"
-            className="inline-flex items-center gap-1 rounded border border-[#27272F] bg-[#16161B] px-2 py-1.5 text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA] disabled:opacity-40 whitespace-nowrap shrink-0"
+            aria-label="Clear current thread"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-40 shrink-0"
           >
             <Trash2 className="h-3.5 w-3.5" />
           </button>
@@ -1440,32 +1469,32 @@ export function ChatTester({
 
       {/* Collapsible Voice & Avatar Settings */}
       {showVoiceSettings && (
-        <div className="border-b border-[#1E1E24] bg-[#0B0B0E] px-4 py-3 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#1E1E24]">
+        <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-5 py-3.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[var(--border-subtle)]">
             <div>
-              <span className="font-medium text-[#FAFAFA]">Voice Mode &amp; Anime Bot</span>
-              <span className="ml-2 font-mono text-[11px] text-[#71717A]">
+              <span className="font-semibold text-[var(--text-primary)]">Voice Mode &amp; Anime Bot</span>
+              <span className="ml-2 font-mono text-[11px] text-[var(--text-muted)]">
                 {cloudAvailable ? 'Hybrid Browser + Gemini Audio' : 'Offline Browser Speech Only'}
               </span>
             </div>
-            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[#E4E4E7]">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
               <input
                 type="checkbox"
                 checked={voicePrefs.handsFreeLoop}
                 onChange={(e) => updateVoicePrefs({ handsFreeLoop: e.target.checked })}
-                className="h-3.5 w-3.5 rounded border-[#27272F] bg-[#16161B] accent-[#6366F1]"
+                className="h-3.5 w-3.5 rounded border-[var(--border-strong)] bg-[var(--bg-elevated)] accent-[var(--accent)]"
               />
               Hands-free loop (auto-listen after speaking)
             </label>
           </div>
 
-          <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-4">
+          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-4">
             <div>
-              <label className="block text-[11px] text-[#A1A1AA]">Speech Input</label>
+              <label className="block text-[11px] font-medium text-[var(--text-muted)]">Speech Input</label>
               <select
                 value={voicePrefs.sttEngine}
                 onChange={(e) => updateVoicePrefs({ sttEngine: e.target.value as VoiceSttEngine })}
-                className="mt-1 w-full rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-xs text-[#FAFAFA] focus:border-[#6366F1] focus:outline-none"
+                className="mt-1 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
               >
                 <option value="auto">Auto (Browser + Gemini)</option>
                 <option value="browser">Browser Speech (Offline)</option>
@@ -1476,11 +1505,11 @@ export function ChatTester({
             </div>
 
             <div>
-              <label className="block text-[11px] text-[#A1A1AA]">Voice Output</label>
+              <label className="block text-[11px] font-medium text-[var(--text-muted)]">Voice Output</label>
               <select
                 value={voicePrefs.ttsEngine}
                 onChange={(e) => updateVoicePrefs({ ttsEngine: e.target.value as VoiceTtsEngine })}
-                className="mt-1 w-full rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-xs text-[#FAFAFA] focus:border-[#6366F1] focus:outline-none"
+                className="mt-1 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
               >
                 <option value="auto">Auto (Gemini + Browser)</option>
                 <option value="browser">Browser Speech (Offline)</option>
@@ -1491,12 +1520,12 @@ export function ChatTester({
             </div>
 
             <div>
-              <label className="block text-[11px] text-[#A1A1AA]">Gemini Voice</label>
+              <label className="block text-[11px] font-medium text-[var(--text-muted)]">Gemini Voice</label>
               <select
                 value={voicePrefs.geminiVoice}
                 disabled={!cloudAvailable || voicePrefs.ttsEngine === 'browser'}
                 onChange={(e) => updateVoicePrefs({ geminiVoice: e.target.value as GeminiTtsVoice })}
-                className="mt-1 w-full rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-xs text-[#FAFAFA] disabled:opacity-50 focus:border-[#6366F1] focus:outline-none"
+                className="mt-1 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] disabled:opacity-50 focus:border-[var(--accent)] focus:outline-none"
               >
                 <option value="Kore">Kore (Bright)</option>
                 <option value="Zephyr">Zephyr (Airy)</option>
@@ -1507,11 +1536,11 @@ export function ChatTester({
             </div>
 
             <div>
-              <label className="block text-[11px] text-[#A1A1AA]">Avatar Walk Mode</label>
+              <label className="block text-[11px] font-medium text-[var(--text-muted)]">Avatar Walk Mode</label>
               <select
                 value={voicePrefs.roamMode}
                 onChange={(e) => updateVoicePrefs({ roamMode: e.target.value as AvatarRoamMode })}
-                className="mt-1 w-full rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-xs text-[#FAFAFA] focus:border-[#6366F1] focus:outline-none"
+                className="mt-1 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
               >
                 <option value="walkway">Bottom Walkway</option>
                 <option value="free">Free Screen Roam</option>
@@ -1524,21 +1553,25 @@ export function ChatTester({
 
       {/* Collapsible OpenAI API Snippet */}
       {showApiSnippet && (
-        <div className="border-b border-[#1E1E24] bg-[#0B0B0E] px-4 py-3">
+        <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-5 py-3.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-[#A1A1AA]">
+            <span className="text-xs font-medium text-[var(--text-secondary)]">
               OpenAI-Compatible Endpoints (/v1/chat/completions &amp; /v1/embeddings)
             </span>
             <button
               type="button"
               onClick={copyApiExample}
-              className="inline-flex items-center gap-1 text-xs text-[#A1A1AA] hover:text-[#FAFAFA]"
+              className="inline-flex items-center gap-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             >
-              {copiedCurl ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+              {copiedCurl ? (
+                <Check className="h-3.5 w-3.5" style={{ color: 'var(--status-local-text)' }} />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
               {copiedCurl ? 'Copied' : 'Copy cURL'}
             </button>
           </div>
-          <pre className="mt-2 overflow-x-auto rounded border border-[#1E1E24] bg-[#09090B] p-2.5 font-mono text-[11px] text-[#E4E4E7]">
+          <pre className="mt-2 overflow-x-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-code)] p-3 font-mono text-[11px] text-[var(--text-primary)]">
             {`POST /v1/chat/completions  |  POST /v1/embeddings  |  GET /v1/models\nbaseURL: "${typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000'}/v1"   model: "${effectiveModel}"`}
           </pre>
         </div>
@@ -1546,8 +1579,8 @@ export function ChatTester({
 
       {/* Collapsible System Prompt */}
       {showSystemControls && (
-        <div className="border-b border-[#1E1E24] bg-[#0D0D10] px-4 py-2.5">
-          <label htmlFor="omnirun-system-prompt" className="block text-[11px] font-medium text-[#A1A1AA]">
+        <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-5 py-3">
+          <label htmlFor="omnirun-system-prompt" className="block text-[11px] font-medium text-[var(--text-muted)]">
             Optional System Prompt Override
           </label>
           <input
@@ -1556,24 +1589,27 @@ export function ChatTester({
             value={systemPrompt}
             onChange={(e) => setSystemPrompt(e.target.value)}
             placeholder="e.g. You are a concise systems architect. Always answer with runnable code."
-            className="mt-1.5 w-full rounded border border-[#27272F] bg-[#16161B] px-2.5 py-1.5 text-xs text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#6366F1] focus:outline-none"
+            className="mt-1.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
           />
         </div>
       )}
 
-      {/* Middle Body: Optional Saved Threads Drawer + Transcript */}
+      {/* Middle Body: Independently Collapsible Saved Threads Drawer + Transcript */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {showThreads && (
-          <aside className="flex w-60 shrink-0 flex-col border-r border-[#1E1E24] bg-[#0B0B0E]">
-            <div className="flex items-center justify-between border-b border-[#1E1E24] px-3 py-2.5">
-              <span className="text-xs font-semibold text-[#FAFAFA]">Saved Sessions</span>
+        {threadsOpen && (
+          <aside
+            aria-label="Saved sessions sidebar"
+            className="flex w-64 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3.5 py-3">
+              <span className="text-xs font-semibold text-[var(--text-primary)]">Saved Sessions</span>
               <div className="flex items-center gap-1">
                 <button
                   type="button"
                   onClick={exportMarkdown}
                   disabled={messages.length === 0}
                   title="Export active thread as Markdown"
-                  className="inline-flex items-center gap-1 rounded border border-[#27272F] bg-[#16161B] px-1.5 py-0.5 font-mono text-[10px] text-[#A1A1AA] hover:text-[#FAFAFA] disabled:opacity-40"
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-40"
                 >
                   <Download className="h-2.5 w-2.5" />
                   .md
@@ -1583,17 +1619,26 @@ export function ChatTester({
                   onClick={exportJson}
                   disabled={messages.length === 0}
                   title="Export active thread as JSON"
-                  className="inline-flex items-center gap-1 rounded border border-[#27272F] bg-[#16161B] px-1.5 py-0.5 font-mono text-[10px] text-[#A1A1AA] hover:text-[#FAFAFA] disabled:opacity-40"
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-40"
                 >
                   <Download className="h-2.5 w-2.5" />
                   .json
                 </button>
+                <button
+                  type="button"
+                  onClick={() => onThreadsOpenChange(false)}
+                  title="Close threads sidebar"
+                  aria-label="Close threads sidebar"
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  <PanelLeftClose className="h-3.5 w-3.5" />
+                </button>
               </div>
             </div>
 
-            <div className="flex-1 divide-y divide-[#1E1E24] overflow-y-auto">
+            <div className="flex-1 divide-y divide-[var(--border-subtle)] overflow-y-auto">
               {threads.length === 0 ? (
-                <div className="p-4 text-center text-xs text-[#71717A]">
+                <div className="p-4 text-center text-xs text-[var(--text-muted)]">
                   Sent prompts automatically save here for offline recall and export.
                 </div>
               ) : (
@@ -1602,8 +1647,8 @@ export function ChatTester({
                   return (
                     <div
                       key={thread.id}
-                      className={`group flex items-start justify-between gap-2 px-3 py-2.5 transition-colors ${
-                        isActive ? 'bg-[#18181F]' : 'hover:bg-[#141418]'
+                      className={`group flex items-start justify-between gap-2 px-3.5 py-3 transition-colors ${
+                        isActive ? 'bg-[var(--bg-hover)]' : 'hover:bg-[var(--bg-elevated)]'
                       }`}
                     >
                       <button
@@ -1611,10 +1656,10 @@ export function ChatTester({
                         onClick={() => selectThread(thread)}
                         className="min-w-0 flex-1 text-left"
                       >
-                        <div className="truncate text-xs font-medium text-[#FAFAFA]">
+                        <div className="truncate text-xs font-medium text-[var(--text-primary)]">
                           {thread.title}
                         </div>
-                        <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10px] text-[#71717A] tabular-nums">
+                        <div className="mt-1 flex items-center gap-1.5 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
                           <span>{thread.messages.length} msgs</span>
                           <span aria-hidden="true">·</span>
                           <span className="truncate">{formatThreadDate(thread.updatedAt)}</span>
@@ -1624,7 +1669,7 @@ export function ChatTester({
                         type="button"
                         onClick={() => deleteThread(thread.id)}
                         aria-label={`Delete thread ${thread.title}`}
-                        className="rounded p-1 text-[#52525B] opacity-0 transition-opacity hover:text-red-400 group-hover:opacity-100"
+                        className="rounded p-1 text-[var(--text-muted)] opacity-0 transition-opacity hover:text-[var(--status-err-text)] group-hover:opacity-100"
                       >
                         <Trash2 className="h-3 w-3" />
                       </button>
@@ -1637,31 +1682,33 @@ export function ChatTester({
         )}
 
         {/* Transcript */}
-        <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
+        <div ref={scrollRef} className="flex-1 overflow-y-auto px-5 py-5 space-y-5">
           {messages.length === 0 ? (
-            <div className="flex h-full flex-col items-center justify-center text-center px-4">
-              <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-[#27272F] bg-[#16161B] text-[#6366F1]">
+            <div className="flex h-full flex-col items-center justify-center text-center px-6">
+              <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--accent)]">
                 {cloudAvailable ? <Sparkles className="h-5 w-5" /> : <Cpu className="h-5 w-5" />}
               </div>
-              <h2 className="mt-3 text-sm font-semibold text-[#FAFAFA]">
-                Test Hybrid &amp; Vision Inference
+              <h2 className="mt-4 text-base font-semibold tracking-tight text-[var(--text-primary)]">
+                Hybrid Local &amp; Cloud Inference Studio
               </h2>
-              <p className="mt-1 max-w-md text-xs leading-relaxed text-[#A1A1AA]">
+              <p className="mt-1.5 max-w-lg text-xs leading-relaxed text-[var(--text-secondary)]">
                 {cloudAvailable
-                  ? 'Attach a photo, PDF, or source file—or send text. Prompts under the token budget route locally (with cloud sandbox fallback), while complexity triggers route to reasoning models.'
-                  : 'Offline Local Mode is active. 100% of requests and supported attachments route directly to your local llama-server instances.'}
+                  ? 'Speak with the Voice Bot, attach photos, PDFs, or source files, or test smart routing between local GGUFs and Gemini reasoning models.'
+                  : 'Offline Local Mode is active. 100% of prompts, voice interactions, and supported attachments route directly to local llama-server runtimes.'}
               </p>
 
-              <div className="mt-5 grid w-full max-w-lg grid-cols-1 gap-2 sm:grid-cols-2">
+              <div className="mt-6 grid w-full max-w-xl grid-cols-1 gap-3 sm:grid-cols-2">
                 {STARTER_PROMPTS.map((item) => (
                   <button
                     key={item.label}
                     type="button"
                     onClick={() => void sendPrompt(item.prompt)}
-                    className="rounded-md border border-[#1E1E24] bg-[#16161B] p-3 text-left transition-colors hover:border-[#6366F1]/50 hover:bg-[#1A1A22]"
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4 text-left transition-colors hover:border-[var(--accent-border)] hover:bg-[var(--bg-hover)]"
                   >
-                    <div className="text-[11px] font-medium text-[#FAFAFA]">{item.label}</div>
-                    <div className="mt-1 line-clamp-2 text-xs text-[#A1A1AA]">{item.prompt}</div>
+                    <div className="text-xs font-semibold text-[var(--text-primary)]">{item.label}</div>
+                    <div className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+                      {item.prompt}
+                    </div>
                   </button>
                 ))}
               </div>
@@ -1673,14 +1720,14 @@ export function ChatTester({
                 className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
               >
                 {msg.role === 'user' ? (
-                  <div className="max-w-[85%] rounded-lg border border-[#27272F] bg-[#18181F] px-3.5 py-2.5 text-sm leading-relaxed text-[#FAFAFA]">
+                  <div className="max-w-[85%] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-4 py-3 text-sm leading-relaxed text-[var(--text-primary)]">
                     {msg.attachments && msg.attachments.length > 0 && (
-                      <div className="mb-2 flex flex-wrap gap-2">
+                      <div className="mb-2.5 flex flex-wrap gap-2">
                         {msg.attachments.map((att) =>
                           att.kind === 'image' && att.dataUrl ? (
                             <div
                               key={att.id}
-                              className="overflow-hidden rounded border border-[#27272F] bg-[#09090B]"
+                              className="overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-code)]"
                             >
                               {/* eslint-disable-next-line @next/next/no-img-element */}
                               <img
@@ -1688,18 +1735,18 @@ export function ChatTester({
                                 alt={att.name}
                                 className="max-h-40 max-w-[220px] object-contain"
                               />
-                              <div className="px-2 py-1 font-mono text-[10px] text-[#A1A1AA] truncate max-w-[220px]">
+                              <div className="px-2 py-1 font-mono text-[10px] text-[var(--text-muted)] truncate max-w-[220px]">
                                 {att.name}
                               </div>
                             </div>
                           ) : (
                             <div
                               key={att.id}
-                              className="inline-flex items-center gap-1.5 rounded border border-[#27272F] bg-[#111114] px-2.5 py-1.5 font-mono text-xs text-[#E4E4E7]"
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]"
                             >
-                              <FileText className="h-3.5 w-3.5 text-[#6366F1] shrink-0" />
+                              <FileText className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
                               <span className="truncate max-w-[180px]">{att.name}</span>
-                              <span className="text-[10px] text-[#71717A] tabular-nums">
+                              <span className="text-[10px] text-[var(--text-muted)] tabular-nums">
                                 {formatFileSize(att.sizeBytes)}
                               </span>
                             </div>
@@ -1710,11 +1757,13 @@ export function ChatTester({
                     <div className="whitespace-pre-wrap">{msg.content}</div>
                   </div>
                 ) : (
-                  <div className="w-full rounded-lg border border-[#1E1E24] bg-[#0D0D10] px-4 py-3">
+                  <div className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-5 py-4">
                     {msg.error ? (
-                      <div className="text-xs text-red-400">{msg.error}</div>
+                      <div className="text-xs font-medium" style={{ color: 'var(--status-err-text)' }}>
+                        {msg.error}
+                      </div>
                     ) : msg.content ? (
-                      <div className="text-sm leading-relaxed text-[#E4E4E7] space-y-2">
+                      <div className="text-sm leading-relaxed text-[var(--text-primary)] space-y-2.5">
                         <Markdown
                           components={{
                             pre({ children }) {
@@ -1726,7 +1775,7 @@ export function ChatTester({
                                 return <CodeBlock className={className}>{children}</CodeBlock>;
                               }
                               return (
-                                <code className="rounded bg-[#18181F] px-1.5 py-0.5 font-mono text-xs text-[#FAFAFA]">
+                                <code className="rounded bg-[var(--bg-elevated)] border border-[var(--border-subtle)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-primary)]">
                                   {children}
                                 </code>
                               );
@@ -1741,13 +1790,13 @@ export function ChatTester({
                               return <ol className="list-decimal pl-5 space-y-1">{children}</ol>;
                             },
                             h1({ children }) {
-                              return <h3 className="text-base font-semibold text-[#FAFAFA] mt-2">{children}</h3>;
+                              return <h3 className="text-base font-semibold text-[var(--text-primary)] mt-2">{children}</h3>;
                             },
                             h2({ children }) {
-                              return <h4 className="text-sm font-semibold text-[#FAFAFA] mt-2">{children}</h4>;
+                              return <h4 className="text-sm font-semibold text-[var(--text-primary)] mt-2">{children}</h4>;
                             },
                             h3({ children }) {
-                              return <h5 className="text-sm font-medium text-[#FAFAFA] mt-1">{children}</h5>;
+                              return <h5 className="text-sm font-medium text-[var(--text-primary)] mt-1">{children}</h5>;
                             },
                           }}
                         >
@@ -1755,30 +1804,41 @@ export function ChatTester({
                         </Markdown>
                       </div>
                     ) : (
-                      <div className="flex items-center gap-2 text-xs text-[#71717A]">
+                      <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         Generating response...
                       </div>
                     )}
 
                     {msg.meta && (
-                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#1E1E24] pt-2.5 text-[11px]">
+                      <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3 text-[11px]">
                         <div className="flex flex-wrap items-center gap-2 min-w-0">
                           <span
-                            className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap ${
+                            className="rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap"
+                            style={
                               msg.meta.engine === 'local'
-                                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
-                                : 'border-sky-500/30 bg-sky-500/10 text-sky-400'
-                            }`}
+                                ? {
+                                    backgroundColor: 'var(--status-local-bg)',
+                                    borderColor: 'var(--status-local-border)',
+                                    color: 'var(--status-local-text)',
+                                  }
+                                : {
+                                    backgroundColor: 'var(--status-cloud-bg)',
+                                    borderColor: 'var(--status-cloud-border)',
+                                    color: 'var(--status-cloud-text)',
+                                  }
+                            }
                           >
                             {msg.meta.engine === 'local' ? 'LOCAL' : 'CLOUD'}
                           </span>
-                          <span className="font-mono text-[#FAFAFA]">{msg.meta.model}</span>
-                          <span aria-hidden="true" className="text-[#52525B]">·</span>
-                          <span className="text-[#A1A1AA] truncate">{msg.meta.reason}</span>
+                          <span className="font-mono font-medium text-[var(--text-primary)]">
+                            {msg.meta.model}
+                          </span>
+                          <span aria-hidden="true" className="text-[var(--text-muted)]">·</span>
+                          <span className="text-[var(--text-secondary)] truncate">{msg.meta.reason}</span>
                         </div>
 
-                        <div className="font-mono text-[#A1A1AA] tabular-nums whitespace-nowrap shrink-0">
+                        <div className="font-mono text-[var(--text-muted)] tabular-nums whitespace-nowrap shrink-0">
                           {msg.meta.tokens_per_sec.toFixed(1)} tok/s · {msg.meta.latency_ms} ms
                         </div>
                       </div>
@@ -1791,22 +1851,29 @@ export function ChatTester({
         </div>
       </div>
 
-      {/* Composer */}
+      {/* Executive Composer */}
       <form
         onSubmit={(e) => {
           e.preventDefault();
           void sendPrompt();
         }}
-        className="border-t border-[#1E1E24] bg-[#0D0D10] p-3"
+        className="border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-5 py-4"
       >
         {voiceError && (
-          <div className="mb-2 flex items-center justify-between rounded border border-red-500/20 bg-red-500/10 px-2.5 py-1.5 text-xs text-red-300">
+          <div
+            className="mb-2.5 flex items-center justify-between rounded-lg border px-3 py-2 text-xs"
+            style={{
+              backgroundColor: 'var(--status-err-bg)',
+              borderColor: 'var(--status-err-border)',
+              color: 'var(--status-err-text)',
+            }}
+          >
             <span>{voiceError}</span>
             <button
               type="button"
               onClick={() => setVoiceError(null)}
               aria-label="Dismiss voice error"
-              className="text-red-300 hover:text-white"
+              className="opacity-80 hover:opacity-100"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -1814,13 +1881,20 @@ export function ChatTester({
         )}
 
         {attachError && (
-          <div className="mb-2 flex items-center justify-between rounded border border-red-500/20 bg-red-500/10 px-2.5 py-1.5 text-xs text-red-300">
+          <div
+            className="mb-2.5 flex items-center justify-between rounded-lg border px-3 py-2 text-xs"
+            style={{
+              backgroundColor: 'var(--status-err-bg)',
+              borderColor: 'var(--status-err-border)',
+              color: 'var(--status-err-text)',
+            }}
+          >
             <span>{attachError}</span>
             <button
               type="button"
               onClick={() => setAttachError(null)}
               aria-label="Dismiss attachment error"
-              className="text-red-300 hover:text-white"
+              className="opacity-80 hover:opacity-100"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -1828,11 +1902,11 @@ export function ChatTester({
         )}
 
         {attachments.length > 0 && (
-          <div className="mb-2.5 flex flex-wrap gap-2">
+          <div className="mb-3 flex flex-wrap gap-2">
             {attachments.map((att) => (
               <div
                 key={att.id}
-                className="flex items-center gap-2 rounded-md border border-[#27272F] bg-[#16161B] px-2 py-1.5"
+                className="flex items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5"
               >
                 {att.kind === 'image' ? (
                   <>
@@ -1844,13 +1918,13 @@ export function ChatTester({
                     />
                   </>
                 ) : (
-                  <FileText className="h-4 w-4 text-[#6366F1] shrink-0" />
+                  <FileText className="h-4 w-4 text-[var(--accent)] shrink-0" />
                 )}
                 <div className="min-w-0">
-                  <div className="max-w-[140px] truncate font-mono text-[11px] text-[#FAFAFA]">
+                  <div className="max-w-[140px] truncate font-mono text-[11px] text-[var(--text-primary)]">
                     {att.name}
                   </div>
-                  <div className="font-mono text-[10px] text-[#71717A] tabular-nums">
+                  <div className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
                     {formatFileSize(att.sizeBytes)}
                   </div>
                 </div>
@@ -1860,7 +1934,7 @@ export function ChatTester({
                     setAttachments((prev) => prev.filter((item) => item.id !== att.id))
                   }
                   aria-label={`Remove ${att.name}`}
-                  className="rounded p-0.5 text-[#71717A] hover:bg-[#27272F] hover:text-[#FAFAFA]"
+                  className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -1892,18 +1966,27 @@ export function ChatTester({
           }}
         />
 
-        <div className="flex items-end gap-2">
-          <div className="flex items-center gap-1 shrink-0 pb-0.5">
+        <div className="flex items-end gap-2.5">
+          <div className="flex items-center gap-1.5 shrink-0 pb-0.5">
             <button
               type="button"
               onClick={toggleListening}
               disabled={streaming || isTranscribing}
               title={isListening ? 'Stop voice input' : 'Voice input (also wakes Anime Voice Bot)'}
               aria-label={isListening ? 'Stop voice input' : 'Start voice input'}
-              className={`inline-flex h-10 w-10 items-center justify-center rounded-md border transition-colors disabled:opacity-40 ${
+              style={
                 isListening
-                  ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-300'
-                  : 'border-[#27272F] bg-[#16161B] text-[#A1A1AA] hover:border-[#6366F1]/50 hover:text-[#FAFAFA]'
+                  ? {
+                      backgroundColor: 'var(--status-local-bg)',
+                      borderColor: 'var(--status-local-border)',
+                      color: 'var(--status-local-text)',
+                    }
+                  : undefined
+              }
+              className={`inline-flex h-10 w-10 items-center justify-center rounded-lg border transition-colors disabled:opacity-40 ${
+                isListening
+                  ? ''
+                  : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--text-primary)]'
               }`}
             >
               {isTranscribing ? (
@@ -1920,7 +2003,7 @@ export function ChatTester({
               disabled={streaming}
               title="Attach photo / image"
               aria-label="Attach photo"
-              className="inline-flex h-10 w-10 items-center justify-center rounded-md border border-[#27272F] bg-[#16161B] text-[#A1A1AA] transition-colors hover:border-[#6366F1]/50 hover:text-[#FAFAFA] disabled:opacity-40"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-border)] hover:text-[var(--text-primary)] disabled:opacity-40"
             >
               <ImagePlus className="h-4 w-4" />
             </button>
@@ -1930,7 +2013,7 @@ export function ChatTester({
               disabled={streaming}
               title="Attach file (PDF, code, text)"
               aria-label="Attach file"
-              className="inline-flex h-10 w-10 items-center justify-center rounded-md border border-[#27272F] bg-[#16161B] text-[#A1A1AA] transition-colors hover:border-[#6366F1]/50 hover:text-[#FAFAFA] disabled:opacity-40"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-border)] hover:text-[var(--text-primary)] disabled:opacity-40"
             >
               <Paperclip className="h-4 w-4" />
             </button>
@@ -1954,14 +2037,19 @@ export function ChatTester({
                   ? 'Ask by word or voice, drop/paste a photo, or attach a file...'
                   : 'Send words or voice to local llama-server (Offline Local Mode)...'
             }
-            className="min-h-[44px] flex-1 resize-none rounded-md border border-[#27272F] bg-[#16161B] px-3 py-2 text-sm text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#6366F1] focus:outline-none"
+            className="min-h-[44px] flex-1 resize-none rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
           />
 
           {streaming ? (
             <button
               type="button"
               onClick={handleStop}
-              className="inline-flex h-10 items-center gap-1.5 rounded-md border border-red-500/40 bg-red-500/15 px-3.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/25 whitespace-nowrap shrink-0"
+              style={{
+                backgroundColor: 'var(--status-err-bg)',
+                borderColor: 'var(--status-err-border)',
+                color: 'var(--status-err-text)',
+              }}
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border px-4 text-xs font-medium transition-opacity hover:opacity-90 whitespace-nowrap shrink-0"
             >
               <Square className="h-3.5 w-3.5" />
               Stop
@@ -1970,14 +2058,14 @@ export function ChatTester({
             <button
               type="submit"
               disabled={!input.trim() && attachments.length === 0}
-              className="inline-flex h-10 items-center gap-1.5 rounded-md bg-[#6366F1] px-4 text-xs font-medium text-white transition-colors hover:bg-[#5558E6] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
             >
               <ArrowUp className="h-3.5 w-3.5" />
               Send
             </button>
           )}
         </div>
-        <div className="mt-1.5 flex items-center justify-between text-[11px] text-[#71717A]">
+        <div className="mt-2 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
           <span>
             {isListening
               ? 'Voice capture active · Speak clearly'
@@ -1985,7 +2073,7 @@ export function ChatTester({
                 ? 'Transcribing audio…'
                 : isSpeaking
                   ? 'Avatar speaking · Click Voice Bot or Stop to interrupt'
-                  : 'Enter to send · Mic for voice · Drop or paste images/files'}
+                  : 'Enter to send · Mic for voice · Ctrl/Cmd+\\ for Focus Mode'}
           </span>
           <span className="font-mono tabular-nums">~{estTokens} est. tokens</span>
         </div>

@@ -16,6 +16,8 @@ function toYamlString(config: OmniRunConfig): string {
     modelsMap[m.id] = {
       repo: m.repo,
       file: m.file,
+      ...(m.mmproj_file ? { mmproj_file: m.mmproj_file } : {}),
+      ...(m.embeddings ? { embeddings: true } : {}),
       n_gpu_layers: m.n_gpu_layers,
       ctx_size: m.ctx_size,
       ...(m.system_prompt ? { system_prompt: m.system_prompt } : {}),
@@ -110,6 +112,10 @@ export function YamlConfigEditor({
                   id,
                   repo: String(val?.repo ?? ''),
                   file: String(val?.file ?? ''),
+                  ...(typeof val?.mmproj_file === 'string' && val.mmproj_file.trim()
+                    ? { mmproj_file: val.mmproj_file }
+                    : {}),
+                  ...(val?.embeddings === true ? { embeddings: true } : {}),
                   n_gpu_layers: Number(val?.n_gpu_layers ?? -1),
                   ctx_size: Number(val?.ctx_size ?? 4096),
                   ...(typeof val?.system_prompt === 'string'
@@ -161,7 +167,11 @@ export function YamlConfigEditor({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ yaml: yamlText }),
       });
-      const data = (await res.json()) as { config?: OmniRunConfig; yaml?: string; error?: string };
+      const data = (await res.json()) as {
+        config?: OmniRunConfig;
+        yaml?: string;
+        error?: string;
+      };
       if (!res.ok) {
         throw new Error(data.error || 'Failed to save configuration.');
       }
@@ -204,21 +214,21 @@ export function YamlConfigEditor({
 
   if (loading) {
     return (
-      <div className="rounded-lg border border-[#1E1E24] bg-[#111114] p-8 text-center text-xs text-[#A1A1AA]">
+      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-10 text-center text-xs text-[var(--text-secondary)]">
         Loading omnirun.yaml...
       </div>
     );
   }
 
   return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+    <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
       {/* Left: Quick Toggle Controls */}
-      <section className="lg:col-span-5 rounded-lg border border-[#1E1E24] bg-[#111114] p-4 space-y-5">
+      <section className="space-y-5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 lg:col-span-5">
         <div>
-          <h2 className="text-sm font-semibold text-[#FAFAFA]">
+          <h2 className="text-sm font-semibold text-[var(--text-primary)]">
             Quick Routing Controls
           </h2>
-          <p className="mt-0.5 text-xs text-[#71717A]">
+          <p className="mt-0.5 text-xs text-[var(--text-muted)]">
             Changes synchronize live with the raw omnirun.yaml manifest.
           </p>
         </div>
@@ -227,10 +237,10 @@ export function YamlConfigEditor({
           <div className="space-y-4">
             {/* Default Mode */}
             <div>
-              <label className="block text-xs font-medium text-[#A1A1AA]">
+              <label className="block text-xs font-medium text-[var(--text-secondary)]">
                 Default Routing Mode
               </label>
-              <div className="mt-1.5 grid grid-cols-3 gap-1 rounded-md border border-[#1E1E24] bg-[#09090B] p-1">
+              <div className="mt-1.5 grid grid-cols-3 gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-1">
                 {(['auto', 'local', 'cloud'] as RoutingMode[]).map((mode) => {
                   const disabled = mode === 'cloud' && !cloudAvailable;
                   const active = config.routing.default_mode === mode;
@@ -245,10 +255,10 @@ export function YamlConfigEditor({
                           routing: { ...prev.routing, default_mode: mode },
                         }))
                       }
-                      className={`rounded px-2.5 py-1.5 font-mono text-xs font-medium transition-colors whitespace-nowrap ${
+                      className={`rounded-md px-2.5 py-1.5 font-mono text-xs font-medium transition-colors whitespace-nowrap ${
                         active
-                          ? 'bg-[#6366F1] text-white'
-                          : 'text-[#A1A1AA] hover:text-[#FAFAFA]'
+                          ? 'bg-[var(--accent)] text-white'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                       } disabled:cursor-not-allowed disabled:opacity-40`}
                     >
                       {mode}
@@ -257,7 +267,10 @@ export function YamlConfigEditor({
                 })}
               </div>
               {!cloudAvailable && (
-                <p className="mt-1 text-[11px] text-amber-300">
+                <p
+                  className="mt-1.5 text-[11px]"
+                  style={{ color: 'var(--status-warn-text)' }}
+                >
                   Cloud mode locked (Offline Local Mode — no API key).
                 </p>
               )}
@@ -268,7 +281,7 @@ export function YamlConfigEditor({
               <div>
                 <label
                   htmlFor="max-local-tokens"
-                  className="block text-xs font-medium text-[#A1A1AA]"
+                  className="block text-xs font-medium text-[var(--text-secondary)]"
                 >
                   Max Local Tokens
                 </label>
@@ -285,12 +298,12 @@ export function YamlConfigEditor({
                       routing: { ...prev.routing, max_local_tokens: val },
                     }));
                   }}
-                  className="mt-1.5 w-full rounded border border-[#27272F] bg-[#16161B] px-2.5 py-1.5 font-mono text-xs text-[#FAFAFA] tabular-nums focus:border-[#6366F1] focus:outline-none"
+                  className="mt-1.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] tabular-nums focus:border-[var(--accent)] focus:outline-none"
                 />
               </div>
 
               <div>
-                <span className="block text-xs font-medium text-[#A1A1AA]">
+                <span className="block text-xs font-medium text-[var(--text-secondary)]">
                   Fallback on Local Error
                 </span>
                 <button
@@ -304,13 +317,24 @@ export function YamlConfigEditor({
                       },
                     }))
                   }
-                  className={`mt-1.5 flex w-full items-center justify-between rounded border px-3 py-1.5 text-xs font-medium transition-colors ${
+                  className="mt-1.5 flex w-full items-center justify-between rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors"
+                  style={
                     config.routing.fallback_on_local_error
-                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-                      : 'border-[#27272F] bg-[#16161B] text-[#A1A1AA]'
-                  }`}
+                      ? {
+                          backgroundColor: 'var(--status-local-bg)',
+                          borderColor: 'var(--status-local-border)',
+                          color: 'var(--status-local-text)',
+                        }
+                      : {
+                          backgroundColor: 'var(--bg-elevated)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-secondary)',
+                        }
+                  }
                 >
-                  <span>{config.routing.fallback_on_local_error ? 'Enabled' : 'Disabled'}</span>
+                  <span>
+                    {config.routing.fallback_on_local_error ? 'Enabled' : 'Disabled'}
+                  </span>
                   <span className="font-mono text-[11px]">
                     {config.routing.fallback_on_local_error ? 'true' : 'false'}
                   </span>
@@ -319,12 +343,12 @@ export function YamlConfigEditor({
             </div>
 
             {/* Cloud Models */}
-            <div className="space-y-3 border-t border-[#1E1E24] pt-4">
+            <div className="space-y-3 border-t border-[var(--border-subtle)] pt-4">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label
                     htmlFor="cloud-default-model"
-                    className="block text-xs font-medium text-[#A1A1AA]"
+                    className="block text-xs font-medium text-[var(--text-secondary)]"
                   >
                     Cloud Default Model
                   </label>
@@ -338,13 +362,13 @@ export function YamlConfigEditor({
                         cloud: { ...prev.cloud, default_model: e.target.value },
                       }))
                     }
-                    className="mt-1.5 w-full rounded border border-[#27272F] bg-[#16161B] px-2.5 py-1.5 font-mono text-xs text-[#FAFAFA] focus:border-[#6366F1] focus:outline-none"
+                    className="mt-1.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                   />
                 </div>
                 <div>
                   <label
                     htmlFor="cloud-reasoning-model"
-                    className="block text-xs font-medium text-[#A1A1AA]"
+                    className="block text-xs font-medium text-[var(--text-secondary)]"
                   >
                     Cloud Reasoning Model
                   </label>
@@ -358,7 +382,7 @@ export function YamlConfigEditor({
                         cloud: { ...prev.cloud, reasoning_model: e.target.value },
                       }))
                     }
-                    className="mt-1.5 w-full rounded border border-[#27272F] bg-[#16161B] px-2.5 py-1.5 font-mono text-xs text-[#FAFAFA] focus:border-[#6366F1] focus:outline-none"
+                    className="mt-1.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                   />
                 </div>
               </div>
@@ -366,7 +390,7 @@ export function YamlConfigEditor({
               <div>
                 <label
                   htmlFor="cloud-temperature"
-                  className="block text-xs font-medium text-[#A1A1AA]"
+                  className="block text-xs font-medium text-[var(--text-secondary)]"
                 >
                   Cloud Temperature ({config.cloud.temperature.toFixed(1)})
                 </label>
@@ -383,21 +407,21 @@ export function YamlConfigEditor({
                       cloud: { ...prev.cloud, temperature: Number(e.target.value) },
                     }))
                   }
-                  className="mt-1.5 w-full accent-[#6366F1]"
+                  className="mt-1.5 w-full accent-[var(--accent)]"
                 />
               </div>
             </div>
 
             {/* Complexity Triggers */}
-            <div className="border-t border-[#1E1E24] pt-4">
-              <label className="block text-xs font-medium text-[#A1A1AA]">
+            <div className="border-t border-[var(--border-subtle)] pt-4">
+              <label className="block text-xs font-medium text-[var(--text-secondary)]">
                 Complexity Triggers
               </label>
               <div className="mt-2 flex flex-wrap gap-1.5">
                 {config.routing.complexity_triggers.map((trigger) => (
                   <span
                     key={trigger}
-                    className="inline-flex items-center gap-1 rounded border border-[#27272F] bg-[#16161B] px-2 py-0.5 font-mono text-xs text-[#E4E4E7]"
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-xs text-[var(--text-primary)]"
                   >
                     {trigger}
                     <button
@@ -414,7 +438,7 @@ export function YamlConfigEditor({
                         }))
                       }
                       aria-label={`Remove ${trigger}`}
-                      className="text-[#71717A] hover:text-red-400"
+                      className="text-[var(--text-muted)] hover:text-[var(--status-err-text)] transition-colors"
                     >
                       <X className="h-3 w-3" />
                     </button>
@@ -433,12 +457,12 @@ export function YamlConfigEditor({
                     }
                   }}
                   placeholder="Add trigger keyword..."
-                  className="flex-1 rounded border border-[#27272F] bg-[#16161B] px-2.5 py-1.5 font-mono text-xs text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#6366F1] focus:outline-none"
+                  className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
                 />
                 <button
                   type="button"
                   onClick={addTrigger}
-                  className="inline-flex items-center gap-1 rounded border border-[#27272F] bg-[#18181D] px-2.5 py-1.5 text-xs font-medium text-[#FAFAFA] hover:bg-[#222229] whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap shrink-0"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   Add
@@ -447,9 +471,9 @@ export function YamlConfigEditor({
             </div>
 
             {/* Configured Local GGUF Models */}
-            <div className="border-t border-[#1E1E24] pt-4 space-y-3">
+            <div className="space-y-3 border-t border-[var(--border-subtle)] pt-4">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-[#A1A1AA]">
+                <span className="text-xs font-medium text-[var(--text-secondary)]">
                   Local Hugging Face Models
                 </span>
                 <button
@@ -470,7 +494,7 @@ export function YamlConfigEditor({
                       ],
                     }))
                   }
-                  className="inline-flex items-center gap-1 rounded border border-[#27272F] bg-[#18181D] px-2 py-1 text-[11px] font-medium text-[#FAFAFA] hover:bg-[#222229]"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
                 >
                   <Plus className="h-3 w-3" />
                   Add Model
@@ -481,7 +505,7 @@ export function YamlConfigEditor({
                 {config.models.map((m, idx) => (
                   <div
                     key={idx}
-                    className="rounded border border-[#1E1E24] bg-[#0B0B0E] p-2.5 space-y-2"
+                    className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <input
@@ -497,7 +521,7 @@ export function YamlConfigEditor({
                             ),
                           }));
                         }}
-                        className="w-full rounded border border-[#27272F] bg-[#16161B] px-2 py-1 font-mono text-xs font-semibold text-[#FAFAFA] focus:border-[#6366F1] focus:outline-none"
+                        className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 font-mono text-xs font-semibold text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                       />
                       <button
                         type="button"
@@ -508,7 +532,7 @@ export function YamlConfigEditor({
                           }))
                         }
                         aria-label={`Remove ${m.id}`}
-                        className="rounded p-1 text-[#71717A] hover:bg-[#1E1E24] hover:text-red-400 shrink-0"
+                        className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-err-text)] transition-colors shrink-0"
                       >
                         <X className="h-3.5 w-3.5" />
                       </button>
@@ -528,7 +552,7 @@ export function YamlConfigEditor({
                             ),
                           }));
                         }}
-                        className="rounded border border-[#27272F] bg-[#16161B] px-2 py-1 font-mono text-[11px] text-[#E4E4E7] focus:border-[#6366F1] focus:outline-none"
+                        className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
                       />
                       <input
                         type="text"
@@ -544,7 +568,7 @@ export function YamlConfigEditor({
                             ),
                           }));
                         }}
-                        className="rounded border border-[#27272F] bg-[#16161B] px-2 py-1 font-mono text-[11px] text-[#E4E4E7] focus:border-[#6366F1] focus:outline-none"
+                        className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
                       />
                     </div>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -564,9 +588,9 @@ export function YamlConfigEditor({
                             ),
                           }));
                         }}
-                        className="rounded border border-[#27272F] bg-[#16161B] px-2 py-1 font-mono text-[11px] text-[#E4E4E7] placeholder:text-[#52525B] focus:border-[#6366F1] focus:outline-none"
+                        className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
                       />
-                      <label className="flex items-center justify-between gap-2 rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-[11px] text-[#A1A1AA]">
+                      <label className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)]">
                         <span>embeddings</span>
                         <input
                           type="checkbox"
@@ -582,12 +606,12 @@ export function YamlConfigEditor({
                               ),
                             }));
                           }}
-                          className="accent-[#6366F1]"
+                          className="accent-[var(--accent)]"
                         />
                       </label>
                     </div>
                     <div className="grid grid-cols-2 gap-2">
-                      <label className="flex items-center justify-between gap-2 rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-[11px] text-[#71717A]">
+                      <label className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] text-[var(--text-muted)]">
                         <span>ctx</span>
                         <input
                           type="number"
@@ -603,10 +627,10 @@ export function YamlConfigEditor({
                               ),
                             }));
                           }}
-                          className="w-16 bg-transparent text-right font-mono text-[#FAFAFA] focus:outline-none tabular-nums"
+                          className="w-16 bg-transparent text-right font-mono text-[var(--text-primary)] focus:outline-none tabular-nums"
                         />
                       </label>
-                      <label className="flex items-center justify-between gap-2 rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-[11px] text-[#71717A]">
+                      <label className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] text-[var(--text-muted)]">
                         <span>ngl</span>
                         <input
                           type="number"
@@ -618,12 +642,15 @@ export function YamlConfigEditor({
                               ...prev,
                               models: prev.models.map((item, i) =>
                                 i === idx
-                                  ? { ...item, n_gpu_layers: Number.isFinite(val) ? val : -1 }
+                                  ? {
+                                      ...item,
+                                      n_gpu_layers: Number.isFinite(val) ? val : -1,
+                                    }
                                   : item
                               ),
                             }));
                           }}
-                          className="w-16 bg-transparent text-right font-mono text-[#FAFAFA] focus:outline-none tabular-nums"
+                          className="w-16 bg-transparent text-right font-mono text-[var(--text-primary)] focus:outline-none tabular-nums"
                         />
                       </label>
                     </div>
@@ -636,17 +663,27 @@ export function YamlConfigEditor({
       </section>
 
       {/* Right: Raw YAML Editor */}
-      <section className="lg:col-span-7 flex flex-col rounded-lg border border-[#1E1E24] bg-[#111114]">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E1E24] px-4 py-3">
+      <section className="flex flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] lg:col-span-7">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-5 py-3.5">
           <div className="flex items-center gap-2.5">
-            <h2 className="font-mono text-sm font-semibold text-[#FAFAFA]">omnirun.yaml</h2>
+            <h2 className="font-mono text-sm font-semibold text-[var(--text-primary)]">
+              omnirun.yaml
+            </h2>
             {parseError ? (
-              <span className="inline-flex items-center gap-1 text-xs text-red-400">
+              <span
+                className="inline-flex items-center gap-1 text-xs font-medium"
+                style={{ color: 'var(--status-err-text)' }}
+              >
                 <AlertCircle className="h-3.5 w-3.5" />
                 Syntax error
               </span>
             ) : (
-              <span className="text-xs text-emerald-400">Valid YAML</span>
+              <span
+                className="text-xs font-medium"
+                style={{ color: 'var(--status-local-text)' }}
+              >
+                Valid YAML
+              </span>
             )}
           </div>
 
@@ -655,7 +692,7 @@ export function YamlConfigEditor({
               type="button"
               onClick={handleReset}
               disabled={yamlText === initialYaml || saving}
-              className="inline-flex items-center gap-1.5 rounded border border-[#27272F] bg-[#18181D] px-3 py-1.5 text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA] disabled:opacity-40 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               Reset
@@ -664,7 +701,7 @@ export function YamlConfigEditor({
               type="button"
               onClick={handleSave}
               disabled={Boolean(parseError) || saving}
-              className="inline-flex items-center gap-1.5 rounded bg-[#6366F1] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#5558E6] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
             >
               {savedToast ? (
                 <>
@@ -682,7 +719,14 @@ export function YamlConfigEditor({
         </div>
 
         {(parseError || saveError) && (
-          <div className="border-b border-red-500/20 bg-red-500/10 px-4 py-2 font-mono text-xs text-red-300">
+          <div
+            className="border-b px-5 py-2.5 font-mono text-xs"
+            style={{
+              backgroundColor: 'var(--status-err-bg)',
+              borderColor: 'var(--status-err-border)',
+              color: 'var(--status-err-text)',
+            }}
+          >
             {saveError || parseError}
           </div>
         )}
@@ -692,7 +736,7 @@ export function YamlConfigEditor({
           onChange={(e) => handleRawYamlChange(e.target.value)}
           spellCheck={false}
           aria-label="omnirun.yaml editor"
-          className="min-h-[520px] flex-1 resize-y bg-[#0B0B0E] p-4 font-mono text-xs leading-6 text-[#E4E4E7] focus:outline-none"
+          className="min-h-[520px] flex-1 resize-y bg-[var(--bg-code)] p-5 font-mono text-xs leading-6 text-[var(--text-primary)] focus:outline-none"
         />
       </section>
     </div>

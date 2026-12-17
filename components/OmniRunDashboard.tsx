@@ -1,7 +1,18 @@
 'use client';
 
+import { PanelRightClose } from 'lucide-react';
 import { motion } from 'motion/react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  applyThemeToDocument,
+  DEFAULT_LAYOUT_PREFS,
+  loadStoredLayout,
+  loadStoredTheme,
+  type OmniRunThemeId,
+  saveStoredLayout,
+  saveStoredTheme,
+  type WorkspaceLayoutPrefs,
+} from '@/lib/theme';
 import type { TelemetryPayload } from '@/lib/types';
 import { ChatTester } from './ChatTester';
 import { HardwareCards } from './HardwareCards';
@@ -17,6 +28,106 @@ export function OmniRunDashboard() {
   const [telemetry, setTelemetry] = useState<TelemetryPayload | null>(null);
   const [telemetryError, setTelemetryError] = useState<string | null>(null);
   const [hfBrowserOpen, setHfBrowserOpen] = useState(false);
+
+  const [themeId, setThemeId] = useState<OmniRunThemeId>('obsidian');
+  const [layout, setLayout] = useState<WorkspaceLayoutPrefs>(DEFAULT_LAYOUT_PREFS);
+  const [focusCollapseSignal, setFocusCollapseSignal] = useState(0);
+
+  const preFocusSnapshotRef = useRef<{ inspectorOpen: boolean; threadsOpen: boolean }>({
+    inspectorOpen: true,
+    threadsOpen: false,
+  });
+
+  // Hydrate persisted theme and workspace panel layout cleanly after mount
+  useEffect(() => {
+    let active = true;
+    Promise.resolve().then(() => {
+      if (!active) return;
+      const savedTheme = loadStoredTheme();
+      setThemeId(savedTheme);
+      applyThemeToDocument(savedTheme);
+
+      const savedLayout = loadStoredLayout();
+      setLayout(savedLayout);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleThemeChange = useCallback((nextTheme: OmniRunThemeId) => {
+    setThemeId(nextTheme);
+    applyThemeToDocument(nextTheme);
+    saveStoredTheme(nextTheme);
+  }, []);
+
+  const updateLayout = useCallback(
+    (updater: (prev: WorkspaceLayoutPrefs) => WorkspaceLayoutPrefs) => {
+      setLayout((prev) => {
+        const next = updater(prev);
+        saveStoredLayout(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleToggleInspector = useCallback(() => {
+    updateLayout((prev) => {
+      const nextInspector = !prev.inspectorOpen;
+      return {
+        ...prev,
+        inspectorOpen: nextInspector,
+        focusMode: !nextInspector && !prev.threadsOpen,
+      };
+    });
+  }, [updateLayout]);
+
+  const handleThreadsOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      updateLayout((prev) => ({
+        ...prev,
+        threadsOpen: nextOpen,
+        focusMode: !nextOpen && !prev.inspectorOpen,
+      }));
+    },
+    [updateLayout]
+  );
+
+  const handleToggleFocusMode = useCallback(() => {
+    updateLayout((prev) => {
+      if (!prev.focusMode) {
+        preFocusSnapshotRef.current = {
+          inspectorOpen: prev.inspectorOpen || !prev.threadsOpen,
+          threadsOpen: prev.threadsOpen,
+        };
+        setFocusCollapseSignal((n) => n + 1);
+        return {
+          inspectorOpen: false,
+          threadsOpen: false,
+          focusMode: true,
+        };
+      }
+      const snap = preFocusSnapshotRef.current;
+      return {
+        inspectorOpen: snap.inspectorOpen,
+        threadsOpen: snap.threadsOpen,
+        focusMode: false,
+      };
+    });
+  }, [updateLayout]);
+
+  // Keyboard shortcut: Ctrl/Cmd + \ toggles Focus Mode (close/restore all side panels)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
+        e.preventDefault();
+        handleToggleFocusMode();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleToggleFocusMode]);
 
   const fetchTelemetry = useCallback(async () => {
     try {
@@ -108,17 +219,30 @@ export function OmniRunDashboard() {
   ];
 
   return (
-    <div className="min-h-screen bg-[#09090B] text-[#FAFAFA]">
+    <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] transition-colors duration-200">
       <HeaderBar
         runtimeMode={runtimeMode}
         cloudAvailable={cloudAvailable}
         activeTab={activeTab}
         onTabChange={setActiveTab}
+        themeId={themeId}
+        onThemeChange={handleThemeChange}
+        inspectorOpen={layout.inspectorOpen}
+        onToggleInspector={handleToggleInspector}
+        focusMode={layout.focusMode}
+        onToggleFocusMode={handleToggleFocusMode}
       />
 
-      <main className="mx-auto max-w-[1600px] px-4 py-5 sm:px-6">
+      <main className="mx-auto max-w-[1680px] px-5 py-6 sm:px-7">
         {telemetryError && (
-          <div className="mb-4 rounded-md border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-300">
+          <div
+            className="mb-5 rounded-xl border px-4 py-3 text-xs font-medium"
+            style={{
+              backgroundColor: 'var(--status-err-bg)',
+              borderColor: 'var(--status-err-border)',
+              color: 'var(--status-err-text)',
+            }}
+          >
             {telemetryError}
           </div>
         )}
@@ -129,10 +253,14 @@ export function OmniRunDashboard() {
             initial={{ opacity: 0, y: 4 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
-            className="grid grid-cols-1 gap-5 lg:grid-cols-12 items-start"
+            className={
+              layout.inspectorOpen
+                ? 'grid grid-cols-1 gap-6 lg:grid-cols-12 items-start'
+                : 'mx-auto w-full max-w-[1160px]'
+            }
           >
-            {/* Left / Primary Split Pane: Live Chat Tester */}
-            <div className="lg:col-span-7">
+            {/* Primary Pane: Executive Chat Studio */}
+            <div className={layout.inspectorOpen ? 'lg:col-span-7' : 'w-full'}>
               <ChatTester
                 runtimeMode={runtimeMode}
                 cloudAvailable={cloudAvailable}
@@ -145,28 +273,57 @@ export function OmniRunDashboard() {
                   telemetry?.configSummary.reasoning_cloud_model ?? 'gemini-2.5-pro'
                 }
                 maxLocalTokens={telemetry?.configSummary.max_local_tokens ?? 4096}
+                threadsOpen={layout.threadsOpen}
+                onThreadsOpenChange={handleThreadsOpenChange}
+                focusCollapseSignal={focusCollapseSignal}
                 onRequestCompleted={() => void fetchTelemetry()}
               />
             </div>
 
-            {/* Right / Telemetry & Model Control Pane */}
-            <div className="lg:col-span-5 space-y-4">
-              <HardwareCards hardware={telemetry?.hardware ?? null} />
-              <ModelManager
-                runtimeMode={runtimeMode}
-                configuredModels={telemetry?.configuredModels ?? []}
-                ollamaModels={telemetry?.ollamaModels ?? []}
-                storage={telemetry?.storage ?? null}
-                onBrowseHf={() => setHfBrowserOpen(true)}
-                onDownloadModel={handleDownloadModel}
-                onDeleteCache={handleDeleteCache}
-                onLoadModel={handleLoadModel}
-                onUnloadModel={handleUnloadModel}
-                onRescanOllama={handleRescanOllama}
-              />
-              <ProcessLogs runtimeMode={runtimeMode} modelIds={allLocalModelIds} />
-              <TelemetryLog entries={telemetry?.recentRequests ?? []} />
-            </div>
+            {/* Collapsible Right Pane: System Inspector (Hardware, Models, Logs, Telemetry) */}
+            {layout.inspectorOpen && (
+              <aside
+                aria-label="System inspector panel"
+                className="lg:col-span-5 space-y-5"
+              >
+                <div className="flex items-center justify-between gap-3 px-1">
+                  <div>
+                    <h2 className="text-xs font-semibold tracking-wide text-[var(--text-primary)]">
+                      System Inspector
+                    </h2>
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      Live hardware telemetry, local runtimes, and routing audit
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleToggleInspector}
+                    title="Close system inspector panel"
+                    aria-label="Close system inspector panel"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] whitespace-nowrap shrink-0"
+                  >
+                    <PanelRightClose className="h-3.5 w-3.5" />
+                    Close
+                  </button>
+                </div>
+
+                <HardwareCards hardware={telemetry?.hardware ?? null} />
+                <ModelManager
+                  runtimeMode={runtimeMode}
+                  configuredModels={telemetry?.configuredModels ?? []}
+                  ollamaModels={telemetry?.ollamaModels ?? []}
+                  storage={telemetry?.storage ?? null}
+                  onBrowseHf={() => setHfBrowserOpen(true)}
+                  onDownloadModel={handleDownloadModel}
+                  onDeleteCache={handleDeleteCache}
+                  onLoadModel={handleLoadModel}
+                  onUnloadModel={handleUnloadModel}
+                  onRescanOllama={handleRescanOllama}
+                />
+                <ProcessLogs runtimeMode={runtimeMode} modelIds={allLocalModelIds} />
+                <TelemetryLog entries={telemetry?.recentRequests ?? []} />
+              </aside>
+            )}
           </motion.div>
         ) : (
           <motion.div

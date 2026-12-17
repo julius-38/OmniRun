@@ -81,10 +81,16 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
           setSearchError(err instanceof Error ? err.message : 'Search failed.');
         }
       });
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown);
     return () => {
       active = false;
+      window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [open]);
+  }, [open, onClose]);
 
   const loadRepoFiles = async (repoId: string) => {
     setSelectedRepo(repoId);
@@ -173,16 +179,23 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
       role="dialog"
       aria-modal="true"
       aria-label="Browse Hugging Face GGUF Models"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-xs"
+      style={{ backgroundColor: 'var(--bg-backdrop)' }}
     >
-      <div className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-lg border border-[#27272F] bg-[#111114]">
+      <div
+        className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)]"
+        style={{ boxShadow: 'var(--shadow-popover)' }}
+      >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[#1E1E24] px-4 py-3">
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-4">
           <div>
-            <h2 className="text-sm font-semibold text-[#FAFAFA]">
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
               Hugging Face GGUF Browser
             </h2>
-            <p className="text-xs text-[#71717A]">
+            <p className="mt-0.5 text-xs text-[var(--text-muted)]">
               Search quantized GGUF repositories, pair vision --mmproj projectors, and add to omnirun.yaml
             </p>
           </div>
@@ -190,14 +203,14 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
             type="button"
             onClick={onClose}
             aria-label="Close Hugging Face browser"
-            className="rounded p-1.5 text-[#A1A1AA] hover:bg-[#1E1E24] hover:text-[#FAFAFA]"
+            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         {/* Search bar */}
-        <div className="border-b border-[#1E1E24] bg-[#0D0D10] px-4 py-3 space-y-2.5">
+        <div className="space-y-3 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-5 py-3.5">
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -206,19 +219,19 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
             className="flex gap-2"
           >
             <div className="relative flex-1">
-              <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-[#71717A]" />
+              <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
               <input
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Search Hugging Face GGUF models (e.g. Qwen2.5-VL, Llama-3.2, nomic-embed)..."
-                className="w-full rounded border border-[#27272F] bg-[#16161B] py-1.5 pl-8 pr-3 text-xs text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#6366F1] focus:outline-none"
+                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-2 pl-9 pr-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
               />
             </div>
             <button
               type="submit"
               disabled={searching}
-              className="inline-flex items-center gap-1.5 rounded bg-[#6366F1] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#5558E6] disabled:opacity-50 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
             >
               {searching && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               Search
@@ -234,7 +247,7 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
                   setQuery(preset);
                   void runSearch(preset);
                 }}
-                className="rounded border border-[#27272F] bg-[#16161B] px-2 py-0.5 font-mono text-[11px] text-[#A1A1AA] hover:border-[#6366F1]/50 hover:text-[#FAFAFA]"
+                className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--text-primary)] transition-colors"
               >
                 {preset}
               </button>
@@ -243,14 +256,19 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
         </div>
 
         {/* Body split */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-[#1E1E24] md:grid-cols-12 md:divide-x md:divide-y-0">
+        <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-[var(--border-subtle)] md:grid-cols-12 md:divide-x md:divide-y-0">
           {/* Left: Repo results */}
-          <div className="md:col-span-5 overflow-y-auto divide-y divide-[#1E1E24]">
+          <div className="divide-y divide-[var(--border-subtle)] overflow-y-auto md:col-span-5">
             {searchError && (
-              <div className="p-4 text-xs text-red-400">{searchError}</div>
+              <div
+                className="p-4 text-xs"
+                style={{ color: 'var(--status-err-text)' }}
+              >
+                {searchError}
+              </div>
             )}
             {repos.length === 0 && !searching ? (
-              <div className="p-6 text-center text-xs text-[#71717A]">
+              <div className="p-6 text-center text-xs text-[var(--text-muted)]">
                 No GGUF repositories found for &ldquo;{query}&rdquo;.
               </div>
             ) : (
@@ -261,14 +279,16 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
                     key={repo.id}
                     type="button"
                     onClick={() => void loadRepoFiles(repo.id)}
-                    className={`w-full px-4 py-3 text-left transition-colors ${
-                      isSelected ? 'bg-[#1A1A22]' : 'hover:bg-[#16161B]'
+                    className={`w-full px-5 py-3.5 text-left transition-colors ${
+                      isSelected
+                        ? 'bg-[var(--accent-soft)]'
+                        : 'hover:bg-[var(--bg-hover)]/60'
                     }`}
                   >
-                    <div className="font-mono text-xs font-semibold text-[#FAFAFA] truncate">
+                    <div className="font-mono text-xs font-semibold text-[var(--text-primary)] truncate">
                       {repo.id}
                     </div>
-                    <div className="mt-1 flex items-center gap-2 font-mono text-[11px] text-[#71717A] tabular-nums">
+                    <div className="mt-1 flex items-center gap-2 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                       <span>{repo.downloads.toLocaleString()} downloads</span>
                       <span aria-hidden="true">·</span>
                       <span>{repo.likes.toLocaleString()} likes</span>
@@ -280,29 +300,43 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
           </div>
 
           {/* Right: Quantization & mmproj picker */}
-          <div className="md:col-span-7 overflow-y-auto p-4">
+          <div className="overflow-y-auto p-5 md:col-span-7">
             {!selectedRepo ? (
-              <div className="flex h-full min-h-[240px] items-center justify-center text-center text-xs text-[#71717A]">
+              <div className="flex h-full min-h-[240px] items-center justify-center text-center text-xs text-[var(--text-muted)]">
                 Select a repository on the left to inspect available GGUF quantizations.
               </div>
             ) : loadingFiles ? (
-              <div className="flex h-48 items-center justify-center gap-2 text-xs text-[#A1A1AA]">
+              <div className="flex h-48 items-center justify-center gap-2 text-xs text-[var(--text-secondary)]">
                 <Loader2 className="h-4 w-4 animate-spin" />
                 Loading GGUF files from {selectedRepo}...
               </div>
             ) : (
               <div className="space-y-4">
                 <div>
-                  <div className="font-mono text-xs font-semibold text-[#FAFAFA]">
+                  <div className="font-mono text-xs font-semibold text-[var(--text-primary)]">
                     {selectedRepo}
                   </div>
                   {filesError && (
-                    <div className="mt-2 rounded border border-red-500/20 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+                    <div
+                      className="mt-2 rounded-lg border px-3 py-2 text-xs"
+                      style={{
+                        backgroundColor: 'var(--status-err-bg)',
+                        borderColor: 'var(--status-err-border)',
+                        color: 'var(--status-err-text)',
+                      }}
+                    >
                       {filesError}
                     </div>
                   )}
                   {saveMessage && (
-                    <div className="mt-2 flex items-center gap-1.5 rounded border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
+                    <div
+                      className="mt-2 flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs"
+                      style={{
+                        backgroundColor: 'var(--status-local-bg)',
+                        borderColor: 'var(--status-local-border)',
+                        color: 'var(--status-local-text)',
+                      }}
+                    >
                       <Check className="h-3.5 w-3.5" />
                       {saveMessage}
                     </div>
@@ -310,12 +344,12 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-[#A1A1AA]">
+                  <label className="block text-xs font-medium text-[var(--text-secondary)]">
                     Select Quantization (.gguf)
                   </label>
-                  <div className="mt-1.5 max-h-44 divide-y divide-[#1E1E24] overflow-y-auto rounded border border-[#1E1E24] bg-[#0B0B0E]">
+                  <div className="mt-1.5 max-h-44 divide-y divide-[var(--border-subtle)] overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]">
                     {mainQuants.length === 0 ? (
-                      <div className="p-3 text-xs text-[#71717A]">
+                      <div className="p-3.5 text-xs text-[var(--text-muted)]">
                         No top-level .gguf files found in this repo.
                       </div>
                     ) : (
@@ -329,14 +363,16 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
                               setSelectedQuant(file.filename);
                               setModelId(suggestModelId(selectedRepo, file.filename));
                             }}
-                            className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors ${
-                              checked ? 'bg-[#6366F1]/15 text-[#FAFAFA]' : 'text-[#D4D4D8] hover:bg-[#16161B]'
+                            className={`flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs transition-colors ${
+                              checked
+                                ? 'bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/60'
                             }`}
                           >
                             <span className="truncate font-mono text-[11px]">
                               {file.filename}
                             </span>
-                            <span className="font-mono text-[11px] text-[#71717A] tabular-nums whitespace-nowrap shrink-0">
+                            <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums whitespace-nowrap shrink-0">
                               {file.quantLabel ? `${file.quantLabel} · ` : ''}
                               {formatBytes(file.sizeBytes)}
                             </span>
@@ -351,7 +387,8 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
                   <div>
                     <label
                       htmlFor="hf-mmproj-select"
-                      className="flex items-center gap-1.5 text-xs font-medium text-emerald-400"
+                      className="flex items-center gap-1.5 text-xs font-medium"
+                      style={{ color: 'var(--status-local-text)' }}
                     >
                       <Eye className="h-3.5 w-3.5" />
                       Vision Projector Detected (--mmproj)
@@ -360,7 +397,7 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
                       id="hf-mmproj-select"
                       value={selectedMmproj}
                       onChange={(e) => setSelectedMmproj(e.target.value)}
-                      className="mt-1.5 w-full rounded border border-[#27272F] bg-[#16161B] px-2.5 py-1.5 font-mono text-xs text-[#FAFAFA] focus:border-[#6366F1] focus:outline-none"
+                      className="mt-1.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                     >
                       <option value="">None (text-only)</option>
                       {mmprojFiles.map((mm) => (
@@ -376,7 +413,7 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
                   <div>
                     <label
                       htmlFor="hf-model-id"
-                      className="block text-xs font-medium text-[#A1A1AA]"
+                      className="block text-xs font-medium text-[var(--text-secondary)]"
                     >
                       OmniRun Model ID
                     </label>
@@ -385,13 +422,13 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
                       type="text"
                       value={modelId}
                       onChange={(e) => setModelId(e.target.value)}
-                      className="mt-1 w-full rounded border border-[#27272F] bg-[#16161B] px-2.5 py-1.5 font-mono text-xs text-[#FAFAFA] focus:border-[#6366F1] focus:outline-none"
+                      className="mt-1.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                     />
                   </div>
                   <div>
                     <label
                       htmlFor="hf-ctx-size"
-                      className="block text-xs font-medium text-[#A1A1AA]"
+                      className="block text-xs font-medium text-[var(--text-secondary)]"
                     >
                       Context Window (ctx)
                     </label>
@@ -402,17 +439,17 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
                       step={512}
                       value={ctxSize}
                       onChange={(e) => setCtxSize(Number(e.target.value) || 4096)}
-                      className="mt-1 w-full rounded border border-[#27272F] bg-[#16161B] px-2.5 py-1.5 font-mono text-xs text-[#FAFAFA] tabular-nums focus:border-[#6366F1] focus:outline-none"
+                      className="mt-1.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] tabular-nums focus:border-[var(--accent)] focus:outline-none"
                     />
                   </div>
                 </div>
 
-                <label className="flex items-center gap-2 text-xs text-[#A1A1AA]">
+                <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
                   <input
                     type="checkbox"
                     checked={embeddings}
                     onChange={(e) => setEmbeddings(e.target.checked)}
-                    className="rounded border-[#27272F] bg-[#16161B] accent-[#6366F1]"
+                    className="rounded border-[var(--border-strong)] bg-[var(--bg-elevated)] accent-[var(--accent)]"
                   />
                   Enable OpenAI /v1/embeddings (--embeddings)
                 </label>
@@ -422,7 +459,7 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
                     type="button"
                     onClick={handleAddModel}
                     disabled={!selectedQuant || !modelId.trim() || saving}
-                    className="inline-flex items-center gap-1.5 rounded bg-[#6366F1] px-4 py-2 text-xs font-medium text-white hover:bg-[#5558E6] disabled:opacity-45 whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-45 transition-colors whitespace-nowrap"
                   >
                     {saving ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />

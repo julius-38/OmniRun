@@ -1003,12 +1003,13 @@ export function AnimeVoiceBot({
         {/* Anchored Speech & Quick-Interaction Bubble */}
         {bubbleExpanded && (
           <div
-            className={`pointer-events-auto absolute bottom-[188px] w-[290px] rounded-lg border border-[#27272F] bg-[#111114]/95 p-3 shadow-2xl backdrop-blur-md ${
+            style={{ boxShadow: 'var(--shadow-popover)' }}
+            className={`pointer-events-auto absolute bottom-[188px] w-[300px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-bubble)] p-3.5 backdrop-blur-md transition-colors duration-200 ${
               renderPos.rightAligned ? 'right-0' : 'left-0'
             }`}
           >
-            <div className="flex items-center justify-between gap-2 border-b border-[#1E1E24] pb-2">
-              <div className="min-w-0 truncate font-mono text-[10px] font-medium text-[#A1A1AA]">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
+              <div className="min-w-0 truncate font-mono text-[10px] font-medium text-[var(--text-muted)]">
                 {statusText}
               </div>
 
@@ -1018,7 +1019,7 @@ export function AnimeVoiceBot({
                   onClick={onCycleRoamMode}
                   title={`Movement: ${roamMode} (click to switch)`}
                   aria-label="Toggle avatar movement mode"
-                  className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#27272F] bg-[#16161B] text-[#A1A1AA] hover:text-[#FAFAFA]"
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                 >
                   <RoamIcon className="h-3 w-3" />
                 </button>
@@ -1027,8 +1028,19 @@ export function AnimeVoiceBot({
                   onClick={onToggleMute}
                   title={voiceMuted ? 'Unmute avatar voice' : 'Mute avatar voice'}
                   aria-label={voiceMuted ? 'Unmute avatar voice' : 'Mute avatar voice'}
-                  className={`inline-flex h-6 w-6 items-center justify-center rounded border border-[#27272F] bg-[#16161B] transition-colors ${
-                    voiceMuted ? 'text-amber-400' : 'text-[#A1A1AA] hover:text-[#FAFAFA]'
+                  style={
+                    voiceMuted
+                      ? {
+                          color: 'var(--status-warn-text)',
+                          borderColor: 'var(--status-warn-border)',
+                          backgroundColor: 'var(--status-warn-bg)',
+                        }
+                      : undefined
+                  }
+                  className={`inline-flex h-6 w-6 items-center justify-center rounded-md border transition-colors ${
+                    voiceMuted
+                      ? ''
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
                   }`}
                 >
                   {voiceMuted ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
@@ -1038,14 +1050,14 @@ export function AnimeVoiceBot({
                   onClick={onCloseBot}
                   title="Hide voice avatar"
                   aria-label="Hide voice avatar"
-                  className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#27272F] bg-[#16161B] text-[#A1A1AA] hover:text-[#FAFAFA]"
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                 >
                   <X className="h-3 w-3" />
                 </button>
               </div>
             </div>
 
-            <p className="mt-2 max-h-24 overflow-y-auto text-xs leading-relaxed text-[#E4E4E7]">
+            <p className="mt-2.5 max-h-24 overflow-y-auto text-xs leading-relaxed text-[var(--text-secondary)]">
               {displayMessage}
             </p>
 
@@ -1058,17 +1070,26 @@ export function AnimeVoiceBot({
                 onSendWordPrompt(trimmed);
                 setWordInput('');
               }}
-              className="mt-2.5 flex items-center gap-1.5"
+              className="mt-3 flex items-center gap-1.5"
             >
               <button
                 type="button"
                 onClick={onToggleListening}
                 title={isListening ? 'Stop listening' : 'Speak to avatar'}
                 aria-label={isListening ? 'Stop listening' : 'Speak to avatar'}
-                className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded border text-xs transition-colors ${
+                style={
                   isListening
-                    ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-300'
-                    : 'border-[#27272F] bg-[#16161B] text-[#A1A1AA] hover:border-[#6366F1]/60 hover:text-[#FAFAFA]'
+                    ? {
+                        backgroundColor: 'var(--status-local-bg)',
+                        borderColor: 'var(--status-local-border)',
+                        color: 'var(--status-local-text)',
+                      }
+                    : undefined
+                }
+                className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border text-xs transition-colors ${
+                  isListening
+                    ? ''
+                    : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--text-primary)]'
                 }`}
               >
                 {isListening ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
@@ -1079,7 +1100,7 @@ export function AnimeVoiceBot({
                 value={wordInput}
                 onChange={(e) => setWordInput(e.target.value)}
                 placeholder="Type words to bot…"
-                className="h-8 min-w-0 flex-1 rounded border border-[#27272F] bg-[#16161B] px-2 text-xs text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#6366F1] focus:outline-none"
+                className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
               />
 
               {isSpeaking ? (
@@ -1088,7 +1109,12 @@ export function AnimeVoiceBot({
                   onClick={onStopSpeaking}
                   title="Stop speaking"
                   aria-label="Stop speaking"
-                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded border border-red-500/40 bg-red-500/15 text-red-300 hover:bg-red-500/25"
+                  style={{
+                    backgroundColor: 'var(--status-err-bg)',
+                    borderColor: 'var(--status-err-border)',
+                    color: 'var(--status-err-text)',
+                  }}
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border hover:opacity-90"
                 >
                   <Square className="h-3 w-3" />
                 </button>
@@ -1098,7 +1124,7 @@ export function AnimeVoiceBot({
                   disabled={!wordInput.trim()}
                   title="Send words to avatar"
                   aria-label="Send words to avatar"
-                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded bg-[#6366F1] text-white hover:bg-[#5558E6] disabled:opacity-40"
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
                 >
                   <ArrowUp className="h-3.5 w-3.5" />
                 </button>
