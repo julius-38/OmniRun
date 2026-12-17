@@ -1,6 +1,6 @@
 'use client';
 
-import yaml from 'js-yaml';
+import { dump as yamlDump, load as yamlLoad } from 'js-yaml';
 import { AlertCircle, Check, Plus, RotateCcw, Save, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { OmniRunConfig, RoutingMode } from '@/lib/types';
@@ -21,7 +21,7 @@ function toYamlString(config: OmniRunConfig): string {
       ...(m.system_prompt ? { system_prompt: m.system_prompt } : {}),
     };
   }
-  return yaml.dump(
+  return yamlDump(
     {
       routing: config.routing,
       cloud: config.cloud,
@@ -91,7 +91,7 @@ export function YamlConfigEditor({
     setYamlText(nextText);
     setSaveError(null);
     try {
-      const parsed = yaml.load(nextText) as Record<string, unknown> | null;
+      const parsed = yamlLoad(nextText) as Record<string, unknown> | null;
       if (!parsed || typeof parsed !== 'object') {
         setParseError('YAML root must be an object.');
         return;
@@ -443,6 +443,153 @@ export function YamlConfigEditor({
                   <Plus className="h-3.5 w-3.5" />
                   Add
                 </button>
+              </div>
+            </div>
+
+            {/* Configured Local GGUF Models */}
+            <div className="border-t border-[#1E1E24] pt-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-[#A1A1AA]">
+                  Local Hugging Face Models
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    applyQuickUpdate((prev) => ({
+                      ...prev,
+                      models: [
+                        ...prev.models,
+                        {
+                          id: `local-custom-${prev.models.length + 1}`,
+                          repo: 'bartowski/Llama-3.2-3B-Instruct-GGUF',
+                          file: 'Llama-3.2-3B-Instruct-Q4_K_M.gguf',
+                          n_gpu_layers: -1,
+                          ctx_size: 4096,
+                          system_prompt: 'You are a helpful local assistant.',
+                        },
+                      ],
+                    }))
+                  }
+                  className="inline-flex items-center gap-1 rounded border border-[#27272F] bg-[#18181D] px-2 py-1 text-[11px] font-medium text-[#FAFAFA] hover:bg-[#222229]"
+                >
+                  <Plus className="h-3 w-3" />
+                  Add Model
+                </button>
+              </div>
+
+              <div className="space-y-2.5">
+                {config.models.map((m, idx) => (
+                  <div
+                    key={idx}
+                    className="rounded border border-[#1E1E24] bg-[#0B0B0E] p-2.5 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <input
+                        type="text"
+                        value={m.id}
+                        aria-label="Model ID"
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          applyQuickUpdate((prev) => ({
+                            ...prev,
+                            models: prev.models.map((item, i) =>
+                              i === idx ? { ...item, id: val } : item
+                            ),
+                          }));
+                        }}
+                        className="w-full rounded border border-[#27272F] bg-[#16161B] px-2 py-1 font-mono text-xs font-semibold text-[#FAFAFA] focus:border-[#6366F1] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applyQuickUpdate((prev) => ({
+                            ...prev,
+                            models: prev.models.filter((_, i) => i !== idx),
+                          }))
+                        }
+                        aria-label={`Remove ${m.id}`}
+                        className="rounded p-1 text-[#71717A] hover:bg-[#1E1E24] hover:text-red-400 shrink-0"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <input
+                        type="text"
+                        value={m.repo}
+                        placeholder="owner/repo"
+                        aria-label="Hugging Face repo"
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          applyQuickUpdate((prev) => ({
+                            ...prev,
+                            models: prev.models.map((item, i) =>
+                              i === idx ? { ...item, repo: val } : item
+                            ),
+                          }));
+                        }}
+                        className="rounded border border-[#27272F] bg-[#16161B] px-2 py-1 font-mono text-[11px] text-[#E4E4E7] focus:border-[#6366F1] focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={m.file}
+                        placeholder="model.gguf"
+                        aria-label="GGUF filename"
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          applyQuickUpdate((prev) => ({
+                            ...prev,
+                            models: prev.models.map((item, i) =>
+                              i === idx ? { ...item, file: val } : item
+                            ),
+                          }));
+                        }}
+                        className="rounded border border-[#27272F] bg-[#16161B] px-2 py-1 font-mono text-[11px] text-[#E4E4E7] focus:border-[#6366F1] focus:outline-none"
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="flex items-center justify-between gap-2 rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-[11px] text-[#71717A]">
+                        <span>ctx</span>
+                        <input
+                          type="number"
+                          value={m.ctx_size}
+                          min={256}
+                          step={512}
+                          onChange={(e) => {
+                            const val = Number(e.target.value) || 4096;
+                            applyQuickUpdate((prev) => ({
+                              ...prev,
+                              models: prev.models.map((item, i) =>
+                                i === idx ? { ...item, ctx_size: val } : item
+                              ),
+                            }));
+                          }}
+                          className="w-16 bg-transparent text-right font-mono text-[#FAFAFA] focus:outline-none tabular-nums"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between gap-2 rounded border border-[#27272F] bg-[#16161B] px-2 py-1 text-[11px] text-[#71717A]">
+                        <span>ngl</span>
+                        <input
+                          type="number"
+                          value={m.n_gpu_layers}
+                          min={-1}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            applyQuickUpdate((prev) => ({
+                              ...prev,
+                              models: prev.models.map((item, i) =>
+                                i === idx
+                                  ? { ...item, n_gpu_layers: Number.isFinite(val) ? val : -1 }
+                                  : item
+                              ),
+                            }));
+                          }}
+                          className="w-16 bg-transparent text-right font-mono text-[#FAFAFA] focus:outline-none tabular-nums"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
           </div>

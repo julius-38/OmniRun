@@ -44,6 +44,17 @@ export function OmniRunDashboard() {
     };
   }, [fetchTelemetry]);
 
+  const handleDownloadModel = async (id: string) => {
+    const res = await fetch(`/api/models/${encodeURIComponent(id)}/download`, {
+      method: 'POST',
+    });
+    const data = (await res.json()) as { error?: string };
+    if (!res.ok) {
+      throw new Error(data.error || `Failed to download ${id}`);
+    }
+    await fetchTelemetry();
+  };
+
   const handleLoadModel = async (id: string) => {
     const res = await fetch(`/api/models/${encodeURIComponent(id)}/load`, {
       method: 'POST',
@@ -127,6 +138,7 @@ export function OmniRunDashboard() {
                 runtimeMode={runtimeMode}
                 configuredModels={telemetry?.configuredModels ?? []}
                 ollamaModels={telemetry?.ollamaModels ?? []}
+                onDownloadModel={handleDownloadModel}
                 onLoadModel={handleLoadModel}
                 onUnloadModel={handleUnloadModel}
                 onRescanOllama={handleRescanOllama}

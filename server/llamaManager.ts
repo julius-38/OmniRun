@@ -520,11 +520,57 @@ class LlamaManager {
   public buildLocalMessages(
     messages: ChatMessage[],
     systemPrompt?: string
-  ): ChatMessage[] {
-    if (!systemPrompt) return messages;
-    const hasSystem = messages.some((m) => m.role === 'system');
-    if (hasSystem) return messages;
-    return [{ role: 'system', content: systemPrompt }, ...messages];
+  ): Array<{ role: ChatMessage['role']; content: string | Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }> }> {
+    const normalized = messages.map((msg) => {
+      if (typeof msg.content === 'string') {
+        return { role: msg.role, content: msg.content };
+      }
+
+      const parts: Array<
+        { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }
+      > = [];
+
+      for (const part of msg.content) {
+        if (part.type === 'text') {
+          parts.push({ type: 'text', text: part.text });
+        } else if (part.type === 'image_url') {
+          parts.push({ type: 'image_url', image_url: { url: part.image_url.url } });
+        } else if (part.type === 'file') {
+          if (part.file.mimeType.startsWith('image/')) {
+            const url = part.file.data.startsWith('data:')
+              ? part.file.data
+              : `data:${part.file.mimeType};base64,${part.file.data}`;
+            parts.push({ type: 'image_url', image_url: { url } });
+          } else if (part.file.mimeType === 'application/pdf') {
+            parts.push({
+              type: 'text',
+              text: `[Attached PDF: ${part.file.name}]`,
+            });
+          } else {
+            parts.push({
+              type: 'text',
+              text: `[Attached file: ${part.file.name}]\n\`\`\`\n${part.file.data}\n\`\`\``,
+            });
+          }
+        }
+      }
+
+      const hasImages = parts.some((p) => p.type === 'image_url');
+      if (!hasImages) {
+        const joined = parts
+          .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
+          .map((p) => p.text)
+          .join('\n\n');
+        return { role: msg.role, content: joined };
+      }
+
+      return { role: msg.role, content: parts };
+    });
+
+    if (!systemPrompt) return normalized;
+    const hasSystem = normalized.some((m) => m.role === 'system');
+    if (hasSystem) return normalized;
+    return [{ role: 'system', content: systemPrompt }, ...normalized];
   }
 }
 

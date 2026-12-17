@@ -23,7 +23,7 @@ async function bootstrap(): Promise<void> {
   const app = express();
   app.set('trust proxy', 1);
   app.use(cors());
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
@@ -77,6 +77,34 @@ async function bootstrap(): Promise<void> {
       count: models.length,
       ollamaModels: llamaManager.getOllamaModelsState(),
     });
+  });
+
+  app.post('/api/models/:id/download', async (req: Request, res: Response) => {
+    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const modelId = decodeURIComponent(rawId || '');
+    if (!modelId) {
+      res.status(400).json({ error: 'Model id is required.' });
+      return;
+    }
+    if (llamaManager.runtimeMode !== 'local') {
+      res.status(400).json({
+        error: 'Downloads are disabled in Cloud Sandbox mode. Run OmniRun locally with llama-server.',
+      });
+      return;
+    }
+    const model = loadConfig().config.models.find((m) => m.id === modelId);
+    if (!model) {
+      res.status(404).json({ error: `Configured HF model "${modelId}" not found.` });
+      return;
+    }
+    try {
+      const localPath = await llamaManager.downloadHuggingFaceModel(model);
+      res.json({ status: 'downloaded', modelId, localPath });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to download model.',
+      });
+    }
   });
 
   app.post('/api/models/:id/load', async (req: Request, res: Response) => {

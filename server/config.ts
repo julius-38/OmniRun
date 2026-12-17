@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import yaml from 'js-yaml';
+import { dump as yamlDump, load as yamlLoad } from 'js-yaml';
 import type { OmniRunConfig, OmniRunModelConfig, RoutingMode } from '../lib/types';
 
 export const CONFIG_PATH = path.resolve(process.cwd(), 'omnirun.yaml');
@@ -55,7 +55,7 @@ export function serializeConfigToYaml(config: OmniRunConfig): string {
     };
   }
 
-  return yaml.dump(
+  return yamlDump(
     {
       routing: config.routing,
       cloud: config.cloud,
@@ -221,7 +221,7 @@ export function ensureConfigExists(): void {
 export function loadConfig(): { config: OmniRunConfig; yamlText: string } {
   ensureConfigExists();
   const yamlText = fs.readFileSync(CONFIG_PATH, 'utf8');
-  const parsed = yaml.load(yamlText);
+  const parsed = yamlLoad(yamlText);
   const config = validateAndNormalizeConfig(parsed);
   cachedConfig = config;
   return { config, yamlText };
@@ -236,7 +236,7 @@ export function saveConfigFromYaml(yamlText: string): { config: OmniRunConfig; y
   if (typeof yamlText !== 'string' || !yamlText.trim()) {
     throw new Error('YAML configuration payload cannot be empty.');
   }
-  const parsed = yaml.load(yamlText);
+  const parsed = yamlLoad(yamlText);
   const config = validateAndNormalizeConfig(parsed);
   const canonicalYaml = serializeConfigToYaml(config);
   const tempPath = `${CONFIG_PATH}.tmp`;

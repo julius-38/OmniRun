@@ -31,7 +31,7 @@ export function HeaderBar({
             OmniRun
           </span>
 
-          <div className="hidden sm:flex items-center gap-2 pl-2 border-l border-[#1E1E24]">
+          <div className="flex items-center gap-1.5 pl-2 border-l border-[#1E1E24] overflow-x-auto">
             <span
               className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 text-xs font-medium whitespace-nowrap shrink-0 ${
                 isLocal

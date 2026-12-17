@@ -133,7 +133,42 @@ export interface TelemetryPayload {
   recentRequests: TelemetryEntry[];
 }
 
+export interface ChatImagePart {
+  type: 'image_url';
+  image_url: {
+    url: string;
+    detail?: 'auto' | 'low' | 'high';
+  };
+}
+
+export interface ChatTextPart {
+  type: 'text';
+  text: string;
+}
+
+export interface ChatFilePart {
+  type: 'file';
+  file: {
+    name: string;
+    mimeType: string;
+    data: string; // base64 or utf-8 text depending on mimeType
+    sizeBytes?: number;
+  };
+}
+
+export type ChatContentPart = ChatTextPart | ChatImagePart | ChatFilePart;
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
-  content: string;
+  content: string | ChatContentPart[];
 }
+
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: 'image' | 'pdf' | 'text';
+  dataUrl: string; // data:<mime>;base64,... for images/pdfs, or raw text content for text files
+}
+

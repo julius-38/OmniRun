@@ -1,9 +1,26 @@
 'use client';
 
-import { ArrowUp, Check, Copy, Cpu, Loader2, Sparkles, Trash2 } from 'lucide-react';
+import {
+  ArrowUp,
+  Check,
+  Code2,
+  Copy,
+  Cpu,
+  FileText,
+  ImagePlus,
+  Loader2,
+  Paperclip,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import type {
+  ChatAttachment,
+  ChatContentPart,
   ConfiguredModelState,
   OllamaModelInfo,
   OmniRunMeta,
@@ -25,8 +42,146 @@ interface TranscriptMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  attachments?: ChatAttachment[];
   meta?: OmniRunMeta;
   error?: string;
+}
+
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MB per file
+const MAX_ATTACHMENTS = 4;
+
+const TEXT_EXTENSIONS = new Set([
+  'txt',
+  'md',
+  'markdown',
+  'json',
+  'yaml',
+  'yml',
+  'ts',
+  'tsx',
+  'js',
+  'jsx',
+  'mjs',
+  'cjs',
+  'py',
+  'rs',
+  'go',
+  'java',
+  'c',
+  'cpp',
+  'h',
+  'hpp',
+  'csv',
+  'log',
+  'sh',
+  'bash',
+  'sql',
+  'html',
+  'css',
+  'xml',
+  'toml',
+  'env',
+]);
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function readBrowserFile(file: File): Promise<ChatAttachment> {
+  if (file.size > MAX_ATTACHMENT_BYTES) {
+    throw new Error(`"${file.name}" exceeds the 10 MB per-file limit.`);
+  }
+
+  const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+  const isImage = file.type.startsWith('image/');
+  const isPdf = file.type === 'application/pdf' || ext === 'pdf';
+  const isText =
+    file.type.startsWith('text/') ||
+    file.type === 'application/json' ||
+    file.type === 'application/xml' ||
+    TEXT_EXTENSIONS.has(ext);
+
+  if (!isImage && !isPdf && !isText) {
+    throw new Error(
+      `Unsupported file "${file.name}". Attach images (PNG/JPEG/WebP/GIF), PDFs, or text/code files.`
+    );
+  }
+
+  const id = `att-${file.name}-${file.size}-${file.lastModified}`;
+
+  if (isImage || isPdf) {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error(`Failed to read "${file.name}".`));
+      reader.readAsDataURL(file);
+    });
+    return {
+      id,
+      name: file.name,
+      mimeType: isPdf ? 'application/pdf' : file.type || 'image/png',
+      sizeBytes: file.size,
+      kind: isPdf ? 'pdf' : 'image',
+      dataUrl,
+    };
+  }
+
+  const textContent = await file.text();
+  return {
+    id,
+    name: file.name,
+    mimeType: file.type || 'text/plain',
+    sizeBytes: file.size,
+    kind: 'text',
+    dataUrl: textContent,
+  };
+}
+
+function buildOpenAIContent(
+  text: string,
+  attachments?: ChatAttachment[]
+): string | ChatContentPart[] {
+  if (!attachments || attachments.length === 0) {
+    return text;
+  }
+
+  const parts: ChatContentPart[] = [];
+  if (text.trim()) {
+    parts.push({ type: 'text', text });
+  }
+
+  for (const att of attachments) {
+    if (att.kind === 'image') {
+      parts.push({
+        type: 'image_url',
+        image_url: { url: att.dataUrl },
+      });
+    } else if (att.kind === 'pdf') {
+      parts.push({
+        type: 'file',
+        file: {
+          name: att.name,
+          mimeType: 'application/pdf',
+          data: att.dataUrl,
+          sizeBytes: att.sizeBytes,
+        },
+      });
+    } else {
+      parts.push({
+        type: 'file',
+        file: {
+          name: att.name,
+          mimeType: att.mimeType,
+          data: att.dataUrl,
+          sizeBytes: att.sizeBytes,
+        },
+      });
+    }
+  }
+
+  return parts;
 }
 
 function CodeBlock({
@@ -94,16 +249,25 @@ export function ChatTester({
   const [selectedModel, setSelectedModel] = useState<string>('auto');
   const [messages, setMessages] = useState<TranscriptMessage[]>([]);
   const [input, setInput] = useState('');
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
   const [streaming, setStreaming] = useState(false);
+  const [showSystemControls, setShowSystemControls] = useState(false);
+  const [systemPrompt, setSystemPrompt] = useState('');
+  const [showApiSnippet, setShowApiSnippet] = useState(false);
+  const [copiedCurl, setCopiedCurl] = useState(false);
+
   const scrollRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const photoInputRef = useRef<HTMLInputElement>(null);
+  const nextIdRef = useRef(0);
 
   const effectiveModel =
     !cloudAvailable && (selectedModel === 'cloud' || selectedModel.startsWith('gemini-'))
       ? 'auto'
       : selectedModel;
-
-  const nextIdRef = useRef(0);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -112,11 +276,60 @@ export function ChatTester({
     }
   }, [messages, streaming]);
 
-  const estTokens = Math.ceil(input.length / 4);
+  const estTokens =
+    Math.ceil(input.length / 4) +
+    attachments.reduce(
+      (sum, att) =>
+        sum + (att.kind === 'image' ? 258 : att.kind === 'pdf' ? 512 : Math.ceil(att.dataUrl.length / 4)),
+      0
+    );
+
+  const addFiles = async (fileList: FileList | File[]) => {
+    setAttachError(null);
+    const incoming = Array.from(fileList);
+    if (incoming.length === 0) return;
+
+    const remaining = MAX_ATTACHMENTS - attachments.length;
+    if (remaining <= 0) {
+      setAttachError(`Maximum ${MAX_ATTACHMENTS} attachments per message.`);
+      return;
+    }
+
+    const slice = incoming.slice(0, remaining);
+    try {
+      const parsed = await Promise.all(slice.map(readBrowserFile));
+      setAttachments((prev) => [...prev, ...parsed]);
+    } catch (err) {
+      setAttachError(err instanceof Error ? err.message : 'Failed to attach file.');
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const files: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      void addFiles(files);
+    }
+  };
 
   const sendPrompt = async (promptText?: string) => {
     const text = (promptText ?? input).trim();
-    if (!text || streaming) return;
+    const currentAttachments = promptText ? [] : attachments;
+    if ((!text && currentAttachments.length === 0) || streaming) return;
+
+    const finalPromptText =
+      text ||
+      (currentAttachments.some((a) => a.kind === 'image')
+        ? 'Describe what you see in the attached image(s).'
+        : 'Analyze the attached file(s).');
 
     nextIdRef.current += 1;
     const userId = `user-${nextIdRef.current}`;
@@ -126,7 +339,8 @@ export function ChatTester({
     const userMsg: TranscriptMessage = {
       id: userId,
       role: 'user',
-      content: text,
+      content: finalPromptText,
+      attachments: currentAttachments.length > 0 ? currentAttachments : undefined,
     };
     const assistantPlaceholder: TranscriptMessage = {
       id: assistantId,
@@ -134,13 +348,23 @@ export function ChatTester({
       content: '',
     };
 
-    const historyForApi = [...messages, userMsg].map((m) => ({
-      role: m.role,
-      content: m.content,
-    }));
+    const apiMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string | ChatContentPart[] }> = [];
+    if (systemPrompt.trim()) {
+      apiMessages.push({ role: 'system', content: systemPrompt.trim() });
+    }
+    for (const m of [...messages, userMsg]) {
+      apiMessages.push({
+        role: m.role,
+        content: buildOpenAIContent(m.content, m.attachments),
+      });
+    }
 
     setMessages((prev) => [...prev, userMsg, assistantPlaceholder]);
-    if (!promptText) setInput('');
+    if (!promptText) {
+      setInput('');
+      setAttachments([]);
+      setAttachError(null);
+    }
     setStreaming(true);
 
     const controller = new AbortController();
@@ -152,7 +376,7 @@ export function ChatTester({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           model: effectiveModel,
-          messages: historyForApi,
+          messages: apiMessages,
           stream: true,
         }),
         signal: controller.signal,
@@ -255,6 +479,10 @@ export function ChatTester({
     }
   };
 
+  const handleStop = () => {
+    abortRef.current?.abort();
+  };
+
   const handleClear = () => {
     if (streaming) {
       abortRef.current?.abort();
@@ -262,17 +490,59 @@ export function ChatTester({
     setMessages([]);
   };
 
+  const copyApiExample = async () => {
+    const baseUrl =
+      typeof window !== 'undefined' ? `${window.location.origin}/v1` : 'http://localhost:3000/v1';
+    const cmd = `curl ${baseUrl}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${effectiveModel}","messages":[{"role":"user","content":"Hello OmniRun"}]}'`;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedCurl(true);
+      setTimeout(() => setCopiedCurl(false), 1800);
+    } catch {
+      // ignore clipboard failure
+    }
+  };
+
   return (
-    <section className="flex h-[calc(100vh-8.5rem)] min-h-[580px] flex-col rounded-lg border border-[#1E1E24] bg-[#111114]">
+    <section
+      onDragOver={(e) => {
+        e.preventDefault();
+        setIsDragging(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+          setIsDragging(false);
+        }
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDragging(false);
+        if (e.dataTransfer?.files?.length) {
+          void addFiles(e.dataTransfer.files);
+        }
+      }}
+      className={`relative flex h-[calc(100vh-8.5rem)] min-h-[580px] flex-col rounded-lg border bg-[#111114] transition-colors ${
+        isDragging ? 'border-[#6366F1]' : 'border-[#1E1E24]'
+      }`}
+    >
       {/* Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E1E24] px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E1E24] px-4 py-3">
         <div className="flex items-center gap-2.5 min-w-0">
           <h1 className="text-sm font-semibold text-[#FAFAFA] whitespace-nowrap">
             Live Chat Tester
           </h1>
-          <span className="hidden sm:inline font-mono text-xs text-[#71717A] whitespace-nowrap">
-            /v1/chat/completions
-          </span>
+          <button
+            type="button"
+            onClick={() => setShowApiSnippet((v) => !v)}
+            className={`hidden sm:inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] transition-colors whitespace-nowrap ${
+              showApiSnippet
+                ? 'border-[#6366F1]/50 bg-[#6366F1]/10 text-[#FAFAFA]'
+                : 'border-[#27272F] bg-[#16161B] text-[#A1A1AA] hover:text-[#FAFAFA]'
+            }`}
+          >
+            <Code2 className="h-3 w-3" />
+            /v1 API
+          </button>
         </div>
 
         <div className="flex items-center gap-2">
@@ -283,7 +553,7 @@ export function ChatTester({
             id="omnirun-model-select"
             value={effectiveModel}
             onChange={(e) => setSelectedModel(e.target.value)}
-            className="rounded border border-[#27272F] bg-[#16161B] px-2.5 py-1.5 font-mono text-xs text-[#FAFAFA] focus:border-[#6366F1] focus:outline-none"
+            className="max-w-[220px] rounded border border-[#27272F] bg-[#16161B] px-2.5 py-1.5 font-mono text-xs text-[#FAFAFA] focus:border-[#6366F1] focus:outline-none"
           >
             <option value="auto">
               auto (Smart Router · ≤{maxLocalTokens} tok)
@@ -323,6 +593,20 @@ export function ChatTester({
 
           <button
             type="button"
+            onClick={() => setShowSystemControls((v) => !v)}
+            title="System prompt"
+            className={`inline-flex items-center gap-1 rounded border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              showSystemControls || systemPrompt.trim()
+                ? 'border-[#6366F1]/50 bg-[#6366F1]/10 text-[#FAFAFA]'
+                : 'border-[#27272F] bg-[#16161B] text-[#A1A1AA] hover:text-[#FAFAFA]'
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            System
+          </button>
+
+          <button
+            type="button"
             onClick={handleClear}
             disabled={messages.length === 0 && !streaming}
             title="Clear conversation"
@@ -334,6 +618,45 @@ export function ChatTester({
         </div>
       </div>
 
+      {/* Collapsible OpenAI API Snippet */}
+      {showApiSnippet && (
+        <div className="border-b border-[#1E1E24] bg-[#0B0B0E] px-4 py-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-[#A1A1AA]">
+              OpenAI-Compatible Endpoint (use base_url ending in /v1 with any SDK)
+            </span>
+            <button
+              type="button"
+              onClick={copyApiExample}
+              className="inline-flex items-center gap-1 text-xs text-[#A1A1AA] hover:text-[#FAFAFA]"
+            >
+              {copiedCurl ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+              {copiedCurl ? 'Copied' : 'Copy cURL'}
+            </button>
+          </div>
+          <pre className="mt-2 overflow-x-auto rounded border border-[#1E1E24] bg-[#09090B] p-2.5 font-mono text-[11px] text-[#E4E4E7]">
+            {`POST /v1/chat/completions  |  GET /v1/models\nbaseURL: "${typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000'}/v1"   model: "${effectiveModel}"`}
+          </pre>
+        </div>
+      )}
+
+      {/* Collapsible System Prompt */}
+      {showSystemControls && (
+        <div className="border-b border-[#1E1E24] bg-[#0D0D10] px-4 py-2.5">
+          <label htmlFor="omnirun-system-prompt" className="block text-[11px] font-medium text-[#A1A1AA]">
+            Optional System Prompt Override
+          </label>
+          <input
+            id="omnirun-system-prompt"
+            type="text"
+            value={systemPrompt}
+            onChange={(e) => setSystemPrompt(e.target.value)}
+            placeholder="e.g. You are a concise systems architect. Always answer with runnable code."
+            className="mt-1.5 w-full rounded border border-[#27272F] bg-[#16161B] px-2.5 py-1.5 text-xs text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#6366F1] focus:outline-none"
+          />
+        </div>
+      )}
+
       {/* Transcript */}
       <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
         {messages.length === 0 ? (
@@ -342,12 +665,12 @@ export function ChatTester({
               {cloudAvailable ? <Sparkles className="h-5 w-5" /> : <Cpu className="h-5 w-5" />}
             </div>
             <h2 className="mt-3 text-sm font-semibold text-[#FAFAFA]">
-              Test Hybrid Inference Routing
+              Test Hybrid & Vision Inference
             </h2>
             <p className="mt-1 max-w-md text-xs leading-relaxed text-[#A1A1AA]">
               {cloudAvailable
-                ? 'In auto mode, prompts under the token budget route to local llama-server (with automatic cloud fallback if in sandbox), while complexity triggers route to cloud reasoning.'
-                : 'Offline Local Mode is active. 100% of requests route directly to your local llama-server instances.'}
+                ? 'Attach a photo, PDF, or source file—or send text. Prompts under the token budget route locally (with cloud sandbox fallback), while complexity triggers route to reasoning models.'
+                : 'Offline Local Mode is active. 100% of requests and supported attachments route directly to your local llama-server instances.'}
             </p>
 
             <div className="mt-5 grid w-full max-w-lg grid-cols-1 gap-2 sm:grid-cols-2">
@@ -372,7 +695,40 @@ export function ChatTester({
             >
               {msg.role === 'user' ? (
                 <div className="max-w-[85%] rounded-lg border border-[#27272F] bg-[#18181F] px-3.5 py-2.5 text-sm leading-relaxed text-[#FAFAFA]">
-                  {msg.content}
+                  {msg.attachments && msg.attachments.length > 0 && (
+                    <div className="mb-2 flex flex-wrap gap-2">
+                      {msg.attachments.map((att) =>
+                        att.kind === 'image' ? (
+                          <div
+                            key={att.id}
+                            className="overflow-hidden rounded border border-[#27272F] bg-[#09090B]"
+                          >
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img
+                              src={att.dataUrl}
+                              alt={att.name}
+                              className="max-h-40 max-w-[220px] object-contain"
+                            />
+                            <div className="px-2 py-1 font-mono text-[10px] text-[#A1A1AA] truncate max-w-[220px]">
+                              {att.name}
+                            </div>
+                          </div>
+                        ) : (
+                          <div
+                            key={att.id}
+                            className="inline-flex items-center gap-1.5 rounded border border-[#27272F] bg-[#111114] px-2.5 py-1.5 font-mono text-xs text-[#E4E4E7]"
+                          >
+                            <FileText className="h-3.5 w-3.5 text-[#6366F1] shrink-0" />
+                            <span className="truncate max-w-[180px]">{att.name}</span>
+                            <span className="text-[10px] text-[#71717A] tabular-nums">
+                              {formatFileSize(att.sizeBytes)}
+                            </span>
+                          </div>
+                        )
+                      )}
+                    </div>
+                  )}
+                  <div className="whitespace-pre-wrap">{msg.content}</div>
                 </div>
               ) : (
                 <div className="w-full rounded-lg border border-[#1E1E24] bg-[#0D0D10] px-4 py-3">
@@ -463,11 +819,114 @@ export function ChatTester({
         }}
         className="border-t border-[#1E1E24] bg-[#0D0D10] p-3"
       >
+        {attachError && (
+          <div className="mb-2 flex items-center justify-between rounded border border-red-500/20 bg-red-500/10 px-2.5 py-1.5 text-xs text-red-300">
+            <span>{attachError}</span>
+            <button
+              type="button"
+              onClick={() => setAttachError(null)}
+              aria-label="Dismiss attachment error"
+              className="text-red-300 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {attachments.length > 0 && (
+          <div className="mb-2.5 flex flex-wrap gap-2">
+            {attachments.map((att) => (
+              <div
+                key={att.id}
+                className="flex items-center gap-2 rounded-md border border-[#27272F] bg-[#16161B] px-2 py-1.5"
+              >
+                {att.kind === 'image' ? (
+                  <>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={att.dataUrl}
+                      alt={att.name}
+                      className="h-8 w-8 rounded object-cover"
+                    />
+                  </>
+                ) : (
+                  <FileText className="h-4 w-4 text-[#6366F1] shrink-0" />
+                )}
+                <div className="min-w-0">
+                  <div className="max-w-[140px] truncate font-mono text-[11px] text-[#FAFAFA]">
+                    {att.name}
+                  </div>
+                  <div className="font-mono text-[10px] text-[#71717A] tabular-nums">
+                    {formatFileSize(att.sizeBytes)}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                  }
+                  aria-label={`Remove ${att.name}`}
+                  className="rounded p-0.5 text-[#71717A] hover:bg-[#27272F] hover:text-[#FAFAFA]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <input
+          ref={photoInputRef}
+          type="file"
+          multiple
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files) void addFiles(e.target.files);
+            e.target.value = '';
+          }}
+        />
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept=".pdf,.txt,.md,.json,.yaml,.yml,.ts,.tsx,.js,.jsx,.py,.rs,.go,.csv,.log,.sh,.sql,.html,.css,application/pdf,text/*"
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files) void addFiles(e.target.files);
+            e.target.value = '';
+          }}
+        />
+
         <div className="flex items-end gap-2">
+          <div className="flex items-center gap-1 shrink-0 pb-0.5">
+            <button
+              type="button"
+              onClick={() => photoInputRef.current?.click()}
+              disabled={streaming}
+              title="Attach photo / image"
+              aria-label="Attach photo"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-md border border-[#27272F] bg-[#16161B] text-[#A1A1AA] transition-colors hover:border-[#6366F1]/50 hover:text-[#FAFAFA] disabled:opacity-40"
+            >
+              <ImagePlus className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={streaming}
+              title="Attach file (PDF, code, text)"
+              aria-label="Attach file"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-md border border-[#27272F] bg-[#16161B] text-[#A1A1AA] transition-colors hover:border-[#6366F1]/50 hover:text-[#FAFAFA] disabled:opacity-40"
+            >
+              <Paperclip className="h-4 w-4" />
+            </button>
+          </div>
+
           <textarea
             rows={2}
             value={input}
             onChange={(e) => setInput(e.target.value)}
+            onPaste={handlePaste}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
@@ -476,26 +935,34 @@ export function ChatTester({
             }}
             placeholder={
               cloudAvailable
-                ? 'Send a prompt (include "architect", "debug", or "refactor" to test reasoning routing)...'
-                : 'Send a prompt to local llama-server (Offline Local Mode)...'
+                ? 'Ask a question, drop/paste a photo, or attach a file...'
+                : 'Send a prompt or file to local llama-server (Offline Local Mode)...'
             }
             className="min-h-[44px] flex-1 resize-none rounded-md border border-[#27272F] bg-[#16161B] px-3 py-2 text-sm text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#6366F1] focus:outline-none"
           />
-          <button
-            type="submit"
-            disabled={!input.trim() || streaming}
-            className="inline-flex h-10 items-center gap-1.5 rounded-md bg-[#6366F1] px-4 text-xs font-medium text-white transition-colors hover:bg-[#5558E6] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
-          >
-            {streaming ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
+
+          {streaming ? (
+            <button
+              type="button"
+              onClick={handleStop}
+              className="inline-flex h-10 items-center gap-1.5 rounded-md border border-red-500/40 bg-red-500/15 px-3.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/25 whitespace-nowrap shrink-0"
+            >
+              <Square className="h-3.5 w-3.5" />
+              Stop
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={!input.trim() && attachments.length === 0}
+              className="inline-flex h-10 items-center gap-1.5 rounded-md bg-[#6366F1] px-4 text-xs font-medium text-white transition-colors hover:bg-[#5558E6] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
+            >
               <ArrowUp className="h-3.5 w-3.5" />
-            )}
-            Send
-          </button>
+              Send
+            </button>
+          )}
         </div>
         <div className="mt-1.5 flex items-center justify-between text-[11px] text-[#71717A]">
-          <span>Enter to send · Shift+Enter for newline</span>
+          <span>Enter to send · Drop or paste images/files</span>
           <span className="font-mono tabular-nums">~{estTokens} est. tokens</span>
         </div>
       </form>

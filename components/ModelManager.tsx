@@ -1,6 +1,18 @@
 'use client';
 
-import { Check, ChevronDown, ChevronUp, Copy, HardDrive, Loader2, Play, RefreshCw, Square, Terminal } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Download,
+  HardDrive,
+  Loader2,
+  Play,
+  RefreshCw,
+  Square,
+  Terminal,
+} from 'lucide-react';
 import { useState } from 'react';
 import type { ConfiguredModelState, OllamaModelInfo, RuntimeMode } from '@/lib/types';
 
@@ -8,6 +20,7 @@ interface ModelManagerProps {
   runtimeMode: RuntimeMode;
   configuredModels: ConfiguredModelState[];
   ollamaModels: OllamaModelInfo[];
+  onDownloadModel: (id: string) => Promise<void>;
   onLoadModel: (id: string) => Promise<void>;
   onUnloadModel: (id: string) => Promise<void>;
   onRescanOllama: () => Promise<void>;
@@ -24,6 +37,7 @@ export function ModelManager({
   runtimeMode,
   configuredModels,
   ollamaModels,
+  onDownloadModel,
   onLoadModel,
   onUnloadModel,
   onRescanOllama,
@@ -35,6 +49,18 @@ export function ModelManager({
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   const isSandbox = runtimeMode === 'cloud-sandbox';
+
+  const handleDownload = async (id: string) => {
+    setActionError(null);
+    setBusyIds((prev) => ({ ...prev, [id]: true }));
+    try {
+      await onDownloadModel(id);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to download model.');
+    } finally {
+      setBusyIds((prev) => ({ ...prev, [id]: false }));
+    }
+  };
 
   const handleLoad = async (id: string) => {
     setActionError(null);
@@ -82,6 +108,10 @@ export function ModelManager({
       // ignore clipboard errors
     }
   };
+
+  const activeCount =
+    configuredModels.filter((m) => m.status === 'loaded').length +
+    ollamaModels.filter((m) => m.status === 'loaded').length;
 
   return (
     <section className="rounded-lg border border-[#1E1E24] bg-[#111114]">
@@ -147,7 +177,7 @@ export function ModelManager({
             Configured GGUF Models
           </h2>
           <span className="font-mono text-xs text-[#71717A] tabular-nums">
-            {configuredModels.length} configured
+            {activeCount} active · {configuredModels.length} configured
           </span>
         </div>
       </div>
@@ -213,7 +243,23 @@ export function ModelManager({
                     )}
                   </div>
 
-                  <div className="shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {!model.downloaded && !isLoaded && (
+                      <button
+                        type="button"
+                        onClick={() => handleDownload(model.id)}
+                        disabled={isSandbox || isBusy}
+                        title={
+                          isSandbox
+                            ? 'Available when running locally with llama-server'
+                            : 'Pre-download GGUF to ~/.omnirun/models'
+                        }
+                        className="inline-flex items-center gap-1 rounded border border-[#27272F] bg-[#16161B] px-2 py-1.5 text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
+                      >
+                        <Download className="h-3 w-3 shrink-0" />
+                      </button>
+                    )}
+
                     {isLoaded ? (
                       <button
                         type="button"

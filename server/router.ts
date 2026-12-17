@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import express, { type Request, type Response } from 'express';
-import type { ChatMessage, OmniRunMeta } from '../lib/types';
+import type { ChatContentPart, ChatMessage, OmniRunMeta } from '../lib/types';
 import { getConfig } from './config';
 import { llamaManager } from './llamaManager';
 import { getDiscoveredOllamaModels } from './ollamaScanner';
@@ -27,9 +27,56 @@ function getGeminiClient(): GoogleGenAI | null {
   return cachedClient;
 }
 
+type GeminiContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; mime_type: string; data: string }
+  | { type: 'document'; mime_type: string; data: string };
+
+type GeminiTurnBlock = {
+  type: 'user_input' | 'model_output';
+  content: GeminiContentBlock[];
+};
+
+function parseDataUrl(url: string): { mimeType: string; data: string } | null {
+  const match = /^data:([^;]+);base64,([\s\S]+)$/.exec(url);
+  if (!match) return null;
+  return { mimeType: match[1], data: match[2] };
+}
+
+function messageTextOnly(content: ChatMessage['content']): string {
+  if (typeof content === 'string') return content;
+  return content
+    .map((part) => {
+      if (part.type === 'text') return part.text;
+      if (part.type === 'file' && !part.file.mimeType.startsWith('image/') && part.file.mimeType !== 'application/pdf') {
+        return part.file.data;
+      }
+      return '';
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
 function estimateTokensFromMessages(messages: ChatMessage[]): number {
-  const totalChars = messages.reduce((sum, m) => sum + (m.content?.length || 0), 0);
-  return Math.ceil(totalChars / 4);
+  let tokens = 0;
+  for (const m of messages) {
+    if (typeof m.content === 'string') {
+      tokens += Math.ceil(m.content.length / 4);
+    } else {
+      for (const part of m.content) {
+        if (part.type === 'text') {
+          tokens += Math.ceil(part.text.length / 4);
+        } else if (part.type === 'image_url') {
+          tokens += 258;
+        } else if (part.type === 'file') {
+          if (part.file.mimeType.startsWith('image/')) tokens += 258;
+          else if (part.file.mimeType === 'application/pdf') tokens += 512;
+          else tokens += Math.ceil(part.file.data.length / 4);
+        }
+      }
+    }
+  }
+  return tokens;
 }
 
 function findMatchedComplexityTrigger(
@@ -37,8 +84,10 @@ function findMatchedComplexityTrigger(
   triggers: string[]
 ): string | null {
   const lastUser = [...messages].reverse().find((m) => m.role === 'user');
-  if (!lastUser?.content) return null;
-  const lower = lastUser.content.toLowerCase();
+  if (!lastUser) return null;
+  const text = messageTextOnly(lastUser.content);
+  if (!text) return null;
+  const lower = text.toLowerCase();
   for (const trigger of triggers) {
     const clean = trigger.trim().toLowerCase();
     if (!clean) continue;
@@ -49,16 +98,73 @@ function findMatchedComplexityTrigger(
   return null;
 }
 
+function toGeminiContentBlocks(content: ChatMessage['content']): GeminiContentBlock[] {
+  if (typeof content === 'string') {
+    return [{ type: 'text', text: content }];
+  }
+
+  const blocks: GeminiContentBlock[] = [];
+  for (const part of content) {
+    if (part.type === 'text') {
+      if (part.text) blocks.push({ type: 'text', text: part.text });
+    } else if (part.type === 'image_url') {
+      const parsed = parseDataUrl(part.image_url.url);
+      if (parsed) {
+        blocks.push({
+          type: 'image',
+          mime_type: parsed.mimeType,
+          data: parsed.data,
+        });
+      }
+    } else if (part.type === 'file') {
+      if (part.file.mimeType.startsWith('image/')) {
+        const rawBase64 = part.file.data.startsWith('data:')
+          ? (parseDataUrl(part.file.data)?.data ?? '')
+          : part.file.data;
+        if (rawBase64) {
+          blocks.push({
+            type: 'image',
+            mime_type: part.file.mimeType,
+            data: rawBase64,
+          });
+        }
+      } else if (part.file.mimeType === 'application/pdf') {
+        const rawBase64 = part.file.data.startsWith('data:')
+          ? (parseDataUrl(part.file.data)?.data ?? '')
+          : part.file.data;
+        if (rawBase64) {
+          blocks.push({
+            type: 'document',
+            mime_type: 'application/pdf',
+            data: rawBase64,
+          });
+        }
+      } else {
+        blocks.push({
+          type: 'text',
+          text: `[Attached file: ${part.file.name}]\n\`\`\`\n${part.file.data}\n\`\`\``,
+        });
+      }
+    }
+  }
+
+  if (blocks.length === 0) {
+    blocks.push({ type: 'text', text: ' ' });
+  }
+  return blocks;
+}
+
 function extractGeminiInput(messages: ChatMessage[]): {
   systemInstruction?: string;
-  input: string;
+  input: string | GeminiContentBlock[] | GeminiTurnBlock[];
 } {
   const systemParts: string[] = [];
   const convoParts: ChatMessage[] = [];
 
   for (const m of messages) {
     if (m.role === 'system') {
-      if (m.content.trim()) systemParts.push(m.content.trim());
+      const text = messageTextOnly(m.content).trim();
+      if (text) systemParts.push(text);
     } else {
       convoParts.push(m);
     }
@@ -67,14 +173,19 @@ function extractGeminiInput(messages: ChatMessage[]): {
   const systemInstruction = systemParts.length > 0 ? systemParts.join('\n\n') : undefined;
 
   if (convoParts.length === 1 && convoParts[0].role === 'user') {
-    return { systemInstruction, input: convoParts[0].content };
+    const blocks = toGeminiContentBlocks(convoParts[0].content);
+    if (blocks.length === 1 && blocks[0].type === 'text') {
+      return { systemInstruction, input: blocks[0].text };
+    }
+    return { systemInstruction, input: blocks };
   }
 
-  const transcript = convoParts
-    .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`)
-    .join('\n\n');
+  const turns: GeminiTurnBlock[] = convoParts.map((m) => ({
+    type: m.role === 'user' ? 'user_input' : 'model_output',
+    content: toGeminiContentBlocks(m.content),
+  }));
 
-  return { systemInstruction, input: transcript };
+  return { systemInstruction, input: turns };
 }
 
 function buildGeminiGenerationConfig(
@@ -87,9 +198,41 @@ function buildGeminiGenerationConfig(
   return { temperature };
 }
 
+function isTransientCloudError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('503') ||
+    msg.includes('429') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('high demand') ||
+    msg.includes('RESOURCE_EXHAUSTED')
+  );
+}
+
+async function createInteractionWithRetry(
+  ai: GoogleGenAI,
+  payload: Parameters<GoogleGenAI['interactions']['create']>[0]
+) {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await ai.interactions.create(payload);
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0 && isTransientCloudError(err)) {
+        await new Promise((r) => setTimeout(r, 600));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
 async function executeCloudCompletion(params: {
   res: Response;
   model: string;
+  fallbackModel?: string;
   requestedModel: string;
   messages: ChatMessage[];
   temperature: number;
@@ -100,12 +243,13 @@ async function executeCloudCompletion(params: {
 }): Promise<void> {
   const {
     res,
-    model,
+    model: primaryModel,
+    fallbackModel,
     requestedModel,
     messages,
     temperature,
     stream,
-    reason,
+    reason: initialReason,
     estPromptTokens,
     startTime,
   } = params;
@@ -116,23 +260,51 @@ async function executeCloudCompletion(params: {
   }
 
   const { systemInstruction, input } = extractGeminiInput(messages);
-  const generationConfig = buildGeminiGenerationConfig(model, temperature);
   const completionId = `chatcmpl-${crypto.randomUUID().slice(0, 12)}`;
   const created = Math.floor(Date.now() / 1000);
 
+  let activeModel = primaryModel;
+  let activeReason = initialReason;
+
+  const createCloudCall = async (targetModel: string, isStream: boolean) => {
+    const generationConfig = buildGeminiGenerationConfig(targetModel, temperature);
+    return createInteractionWithRetry(ai, {
+      model: targetModel,
+      input: input as Parameters<GoogleGenAI['interactions']['create']>[0]['input'],
+      ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
+      ...(generationConfig ? { generation_config: generationConfig } : {}),
+      stream: isStream,
+      store: false,
+    });
+  };
+
   if (stream) {
+    let streamRes: AsyncIterable<{
+      event_type: string;
+      delta?: { type?: string; text?: string };
+    }>;
+
+    try {
+      streamRes = (await createCloudCall(activeModel, true)) as AsyncIterable<{
+        event_type: string;
+        delta?: { type?: string; text?: string };
+      }>;
+    } catch (err) {
+      if (fallbackModel && fallbackModel !== activeModel && isTransientCloudError(err)) {
+        activeModel = fallbackModel;
+        activeReason = `${initialReason} (fallback to ${fallbackModel})`;
+        streamRes = (await createCloudCall(activeModel, true)) as AsyncIterable<{
+          event_type: string;
+          delta?: { type?: string; text?: string };
+        }>;
+      } else {
+        throw err;
+      }
+    }
+
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
-
-    const streamRes = await ai.interactions.create({
-      model,
-      input,
-      ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
-      ...(generationConfig ? { generation_config: generationConfig } : {}),
-      stream: true,
-      store: false,
-    });
 
     let fullText = '';
     let sentRole = false;
@@ -140,7 +312,7 @@ async function executeCloudCompletion(params: {
     for await (const event of streamRes) {
       if (
         event.event_type === 'step.delta' &&
-        event.delta.type === 'text' &&
+        event.delta?.type === 'text' &&
         event.delta.text
       ) {
         const chunkText = event.delta.text;
@@ -154,7 +326,7 @@ async function executeCloudCompletion(params: {
           id: completionId,
           object: 'chat.completion.chunk',
           created,
-          model,
+          model: activeModel,
           choices: [
             {
               index: 0,
@@ -173,8 +345,8 @@ async function executeCloudCompletion(params: {
 
     const meta: OmniRunMeta = {
       engine: 'cloud',
-      model,
-      reason,
+      model: activeModel,
+      reason: activeReason,
       latency_ms: latencyMs,
       tokens_per_sec: tokensPerSec,
     };
@@ -183,7 +355,7 @@ async function executeCloudCompletion(params: {
       id: completionId,
       object: 'chat.completion.chunk',
       created,
-      model,
+      model: activeModel,
       choices: [
         {
           index: 0,
@@ -207,9 +379,9 @@ async function executeCloudCompletion(params: {
       id: completionId,
       timestamp: new Date().toISOString(),
       engine: 'cloud',
-      model,
+      model: activeModel,
       requestedModel,
-      reason,
+      reason: activeReason,
       latency_ms: latencyMs,
       tokens_per_sec: tokensPerSec,
       promptTokens: estPromptTokens,
@@ -219,13 +391,18 @@ async function executeCloudCompletion(params: {
     return;
   }
 
-  const interaction = await ai.interactions.create({
-    model,
-    input,
-    ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
-    ...(generationConfig ? { generation_config: generationConfig } : {}),
-    store: false,
-  });
+  let interaction: { output_text?: string };
+  try {
+    interaction = (await createCloudCall(activeModel, false)) as { output_text?: string };
+  } catch (err) {
+    if (fallbackModel && fallbackModel !== activeModel && isTransientCloudError(err)) {
+      activeModel = fallbackModel;
+      activeReason = `${initialReason} (fallback to ${fallbackModel})`;
+      interaction = (await createCloudCall(activeModel, false)) as { output_text?: string };
+    } else {
+      throw err;
+    }
+  }
 
   const text = interaction.output_text ?? '';
   const latencyMs = Math.max(1, Date.now() - startTime);
@@ -234,8 +411,8 @@ async function executeCloudCompletion(params: {
 
   const meta: OmniRunMeta = {
     engine: 'cloud',
-    model,
-    reason,
+    model: activeModel,
+    reason: activeReason,
     latency_ms: latencyMs,
     tokens_per_sec: tokensPerSec,
   };
@@ -244,9 +421,9 @@ async function executeCloudCompletion(params: {
     id: completionId,
     timestamp: new Date().toISOString(),
     engine: 'cloud',
-    model,
+    model: activeModel,
     requestedModel,
-    reason,
+    reason: activeReason,
     latency_ms: latencyMs,
     tokens_per_sec: tokensPerSec,
     promptTokens: estPromptTokens,
@@ -258,7 +435,7 @@ async function executeCloudCompletion(params: {
     id: completionId,
     object: 'chat.completion',
     created,
-    model,
+    model: activeModel,
     choices: [
       {
         index: 0,
@@ -502,6 +679,52 @@ async function executeLocalCompletion(params: {
   });
 }
 
+function validateContentParts(rawContent: unknown): string | ChatContentPart[] | null {
+  if (typeof rawContent === 'string') return rawContent;
+  if (!Array.isArray(rawContent) || rawContent.length === 0) return null;
+
+  const parts: ChatContentPart[] = [];
+  for (const item of rawContent) {
+    if (!item || typeof item !== 'object') return null;
+    const rec = item as Record<string, unknown>;
+    if (rec.type === 'text' && typeof rec.text === 'string') {
+      parts.push({ type: 'text', text: rec.text });
+    } else if (
+      rec.type === 'image_url' &&
+      rec.image_url &&
+      typeof rec.image_url === 'object' &&
+      typeof (rec.image_url as Record<string, unknown>).url === 'string'
+    ) {
+      const url = (rec.image_url as Record<string, unknown>).url as string;
+      if (!url.startsWith('data:image/')) {
+        return null;
+      }
+      parts.push({ type: 'image_url', image_url: { url } });
+    } else if (
+      rec.type === 'file' &&
+      rec.file &&
+      typeof rec.file === 'object' &&
+      typeof (rec.file as Record<string, unknown>).name === 'string' &&
+      typeof (rec.file as Record<string, unknown>).mimeType === 'string' &&
+      typeof (rec.file as Record<string, unknown>).data === 'string'
+    ) {
+      const f = rec.file as Record<string, unknown>;
+      parts.push({
+        type: 'file',
+        file: {
+          name: String(f.name),
+          mimeType: String(f.mimeType),
+          data: String(f.data),
+          sizeBytes: typeof f.sizeBytes === 'number' ? f.sizeBytes : undefined,
+        },
+      });
+    } else {
+      return null;
+    }
+  }
+  return parts;
+}
+
 export function createOpenAIRouter(): express.Router {
   const router = express.Router();
 
@@ -600,18 +823,28 @@ export function createOpenAIRouter(): express.Router {
       if (
         !msg ||
         typeof msg !== 'object' ||
-        (msg.role !== 'system' && msg.role !== 'user' && msg.role !== 'assistant') ||
-        typeof msg.content !== 'string'
+        (msg.role !== 'system' && msg.role !== 'user' && msg.role !== 'assistant')
       ) {
         res.status(400).json({
           error: {
-            message: 'Each message must have role ("system" | "user" | "assistant") and string content.',
+            message: 'Each message must have role ("system" | "user" | "assistant").',
             type: 'invalid_request_error',
           },
         });
         return;
       }
-      messages.push({ role: msg.role, content: msg.content });
+      const validContent = validateContentParts((msg as { content?: unknown }).content);
+      if (validContent === null) {
+        res.status(400).json({
+          error: {
+            message:
+              'Each message content must be a string or an array of text, data-URL image_url, or file parts.',
+            type: 'invalid_request_error',
+          },
+        });
+        return;
+      }
+      messages.push({ role: msg.role, content: validContent });
     }
 
     const requestedModel =
@@ -634,7 +867,12 @@ export function createOpenAIRouter(): express.Router {
       config.routing.complexity_triggers
     );
 
-    const recordErrorMetric = (engine: 'local' | 'cloud', modelName: string, reason: string, errMsg: string) => {
+    const recordErrorMetric = (
+      engine: 'local' | 'cloud',
+      modelName: string,
+      reason: string,
+      errMsg: string
+    ) => {
       recordTelemetry({
         id: `err-${crypto.randomUUID().slice(0, 8)}`,
         timestamp: new Date().toISOString(),
@@ -655,7 +893,9 @@ export function createOpenAIRouter(): express.Router {
       // Zero-API-Key Mode: 100% offline local routing
       if (!cloudReady) {
         const targetLocal =
-          requestedModel !== 'auto' && requestedModel !== 'cloud' && !requestedModel.startsWith('gemini-')
+          requestedModel !== 'auto' &&
+          requestedModel !== 'cloud' &&
+          !requestedModel.startsWith('gemini-')
             ? requestedModel
             : undefined;
         const reason = 'Offline Local Mode (No API Key)';
@@ -692,6 +932,8 @@ export function createOpenAIRouter(): express.Router {
         await executeCloudCompletion({
           res,
           model: cloudModel,
+          fallbackModel:
+            cloudModel === config.cloud.reasoning_model ? config.cloud.default_model : undefined,
           requestedModel,
           messages,
           temperature,
@@ -757,6 +999,7 @@ export function createOpenAIRouter(): express.Router {
         await executeCloudCompletion({
           res,
           model: cloudModel,
+          fallbackModel: config.cloud.default_model,
           requestedModel,
           messages,
           temperature,
@@ -788,6 +1031,7 @@ export function createOpenAIRouter(): express.Router {
           await executeCloudCompletion({
             res,
             model: config.cloud.reasoning_model,
+            fallbackModel: config.cloud.default_model,
             requestedModel,
             messages,
             temperature,
