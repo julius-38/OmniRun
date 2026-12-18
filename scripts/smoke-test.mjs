@@ -140,7 +140,73 @@ async function run() {
   assert.ok(modelsData.data.length >= 1);
   console.log(`[smoke] 10. /v1/models OK (${modelsData.data.length} models listed)`);
 
-  console.log('[smoke] ALL 10 LIVE SMOKE CHECKS PASSED');
+  // 11. Local Knowledge Base & Hybrid RAG end-to-end lifecycle
+  const ragColId = 'smoke-rag-kb';
+  await fetch(`${BASE}/api/rag/collections/${ragColId}`, {
+    method: 'DELETE',
+    headers: authHeaders,
+  }).catch(() => undefined);
+
+  const ragCreate = await fetch(`${BASE}/api/rag/collections`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({
+      id: ragColId,
+      name: 'Smoke RAG Collection',
+      description: 'Live smoke test index',
+      chunkingMode: 'auto',
+      shared: true,
+    }),
+  });
+  assert.equal(ragCreate.status, 201, 'POST /api/rag/collections should return 201');
+
+  const ragUpsert = await fetch(`${BASE}/api/rag/collections/${ragColId}/documents`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({
+      documents: [
+        {
+          relativePath: 'server/router.ts',
+          content:
+            'export function parseRagVirtualModel(name: string) {\n  return name.startsWith("rag:");\n}\n',
+          sourceType: 'upload',
+        },
+      ],
+    }),
+  });
+  assert.equal(ragUpsert.status, 201, 'POST /api/rag/collections/:id/documents should return 201');
+
+  const ragQueryRes = await fetch(`${BASE}/api/rag/collections/${ragColId}/query`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({
+      query: 'parseRagVirtualModel rag prefix',
+      mode: 'hybrid',
+      topK: 3,
+    }),
+  });
+  assert.equal(ragQueryRes.status, 200, 'POST /api/rag/collections/:id/query should return 200');
+  const ragQuery = await ragQueryRes.json();
+  assert.ok(ragQuery.hits.length >= 1, 'Hybrid RAG query should return at least 1 hit');
+  assert.equal(ragQuery.hits[0].relativePath, 'server/router.ts');
+
+  const vModelsRes = await fetch(`${BASE}/v1/models`, { headers: authHeaders });
+  const vModels = await vModelsRes.json();
+  assert.ok(
+    vModels.data.some((m) => m.id === `rag:${ragColId}@auto`),
+    'GET /v1/models should advertise virtual model rag:smoke-rag-kb@auto'
+  );
+
+  const ragDel = await fetch(`${BASE}/api/rag/collections/${ragColId}`, {
+    method: 'DELETE',
+    headers: authHeaders,
+  });
+  assert.equal(ragDel.status, 200, 'DELETE /api/rag/collections/:id should succeed');
+  console.log(
+    `[smoke] 11. Local Knowledge Base & Hybrid RAG OK (hits=${ragQuery.hits.length}, backend=${ragQuery.embeddingBackend}, virtualModel=rag:${ragColId}@auto)`
+  );
+
+  console.log('[smoke] ALL 11 LIVE SMOKE CHECKS PASSED');
 }
 
 run().catch((err) => {

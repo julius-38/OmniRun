@@ -2,11 +2,22 @@ import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import express, { type Request, type Response } from 'express';
 import { buildReActSystemPrompt } from '../lib/reactTools';
-import type { ChatContentPart, ChatMessage, OmniRunMeta } from '../lib/types';
+import type {
+  ChatContentPart,
+  ChatMessage,
+  OmniRunMeta,
+  OmniRunRagRequestOptions,
+  RagRetrievalMode,
+} from '../lib/types';
 import { getConfig } from './config';
 import { llamaManager, QueueBackpressureError } from './llamaManager';
 import { observability } from './observability';
 import { getDiscoveredOllamaModels } from './ollamaScanner';
+import {
+  buildRagGroundedPrompt,
+  parseRagVirtualModel,
+  ragManager,
+} from './ragManager';
 import {
   type AuthenticatedContext,
   getClientIp,
@@ -248,6 +259,7 @@ async function executeCloudCompletion(params: {
   reason: string;
   estPromptTokens: number;
   startTime: number;
+  ragMeta?: OmniRunMeta['rag'];
 }): Promise<void> {
   const {
     res,
@@ -260,6 +272,7 @@ async function executeCloudCompletion(params: {
     reason: initialReason,
     estPromptTokens,
     startTime,
+    ragMeta,
   } = params;
 
   const ai = getGeminiClient();
@@ -357,6 +370,7 @@ async function executeCloudCompletion(params: {
       reason: activeReason,
       latency_ms: latencyMs,
       tokens_per_sec: tokensPerSec,
+      ...(ragMeta ? { rag: ragMeta } : {}),
     };
 
     const finalChunk = {
@@ -423,6 +437,7 @@ async function executeCloudCompletion(params: {
     reason: activeReason,
     latency_ms: latencyMs,
     tokens_per_sec: tokensPerSec,
+    ...(ragMeta ? { rag: ragMeta } : {}),
   };
 
   recordTelemetry({
@@ -472,6 +487,7 @@ async function executeLocalCompletion(params: {
   reason: string;
   estPromptTokens: number;
   startTime: number;
+  ragMeta?: OmniRunMeta['rag'];
 }): Promise<void> {
   const {
     res,
@@ -485,6 +501,7 @@ async function executeLocalCompletion(params: {
     reason,
     estPromptTokens,
     startTime,
+    ragMeta,
   } = params;
 
   const proc = await llamaManager.ensureModelReadyForInference(targetLocalModelId);
@@ -591,6 +608,7 @@ async function executeLocalCompletion(params: {
       reason,
       latency_ms: latencyMs,
       tokens_per_sec: tokensPerSec,
+      ...(ragMeta ? { rag: ragMeta } : {}),
     };
 
     const metaChunk = {
@@ -664,6 +682,7 @@ async function executeLocalCompletion(params: {
     reason,
     latency_ms: latencyMs,
     tokens_per_sec: tokensPerSec,
+    ...(ragMeta ? { rag: ragMeta } : {}),
   };
 
   recordTelemetry({
@@ -832,9 +851,26 @@ export function createOpenAIRouter(): express.Router {
       );
     }
 
+    try {
+      for (const col of ragManager.listCollections(authCtx)) {
+        models.push({
+          id: `rag:${col.id}@auto`,
+          object: 'model',
+          created,
+          owned_by: 'omnirun-rag',
+          omnirun_engine: 'local',
+        });
+      }
+    } catch {
+      // ignore transient RAG catalog read error
+    }
+
     const filteredModels =
       authCtx && authCtx.user.role !== 'admin'
-        ? models.filter((m) => securityManager.canAccessModel(authCtx, m.id))
+        ? models.filter((m) => {
+            const virtual = parseRagVirtualModel(m.id);
+            return securityManager.canAccessModel(authCtx, virtual ? virtual.targetModel : m.id);
+          })
         : models;
 
     res.json({ object: 'list', data: filteredModels });
@@ -1120,6 +1156,7 @@ export function createOpenAIRouter(): express.Router {
       temperature?: unknown;
       max_tokens?: unknown;
       omnirun_tools?: unknown;
+      omnirun_rag?: unknown;
     };
 
     if (!Array.isArray(body?.messages) || body.messages.length === 0) {
@@ -1183,8 +1220,44 @@ export function createOpenAIRouter(): express.Router {
       }
     }
 
-    const requestedModel =
+    const rawRequestedModel =
       typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'auto';
+    const virtualRag = parseRagVirtualModel(rawRequestedModel);
+    const requestedModel = virtualRag ? virtualRag.targetModel : rawRequestedModel;
+
+    let ragRequest: OmniRunRagRequestOptions | null = null;
+    if (body.omnirun_rag && typeof body.omnirun_rag === 'object' && !Array.isArray(body.omnirun_rag)) {
+      const rawRag = body.omnirun_rag as Record<string, unknown>;
+      const col =
+        typeof rawRag.collection === 'string' && rawRag.collection.trim()
+          ? rawRag.collection.trim()
+          : virtualRag?.collectionId ?? '';
+      if (col) {
+        const rawMode = rawRag.mode;
+        const mode: RagRetrievalMode =
+          rawMode === 'bm25' || rawMode === 'dense' || rawMode === 'hybrid'
+            ? rawMode
+            : 'hybrid';
+        ragRequest = {
+          collection: col,
+          top_k: typeof rawRag.top_k === 'number' ? rawRag.top_k : 5,
+          mode,
+          min_score: typeof rawRag.min_score === 'number' ? rawRag.min_score : 0,
+          include_citations: rawRag.include_citations !== false,
+          max_context_tokens:
+            typeof rawRag.max_context_tokens === 'number' ? rawRag.max_context_tokens : 2800,
+        };
+      }
+    } else if (virtualRag) {
+      ragRequest = {
+        collection: virtualRag.collectionId,
+        top_k: 5,
+        mode: 'hybrid',
+        include_citations: true,
+        max_context_tokens: 2800,
+      };
+    }
+
     const stream = Boolean(body.stream);
     const config = getConfig();
     const cloudReady = isCloudAvailable();
@@ -1238,9 +1311,70 @@ export function createOpenAIRouter(): express.Router {
       maxTokens = gate.effectiveMaxTokens;
     }
 
+    let ragMeta: OmniRunMeta['rag'] | undefined;
+    if (ragRequest) {
+      const traceId =
+        typeof res.getHeader('X-Request-Id') === 'string'
+          ? String(res.getHeader('X-Request-Id'))
+          : undefined;
+      const ragSpan = observability.startSpan('rag.retrieve', 'router', traceId, {
+        collection: ragRequest.collection,
+        mode: ragRequest.mode ?? 'hybrid',
+      });
+      try {
+        const lastUser = [...rawMessages].reverse().find((m) => m.role === 'user');
+        const userQuery = lastUser ? messageTextOnly(lastUser.content).trim() : '';
+        const queryRes = await ragManager.queryCollection({
+          collectionId: ragRequest.collection,
+          query: userQuery,
+          topK: ragRequest.top_k,
+          mode: ragRequest.mode,
+          minScore: ragRequest.min_score,
+          actor: authCtx,
+        });
+        if (queryRes.hits.length > 0) {
+          const groundedBlock = buildRagGroundedPrompt(
+            queryRes.collectionId,
+            queryRes.hits,
+            ragRequest.max_context_tokens
+          );
+          if (groundedBlock) {
+            messages = [{ role: 'system', content: groundedBlock }, ...messages];
+          }
+        }
+        ragMeta = {
+          collection: queryRes.collectionId,
+          mode: queryRes.mode,
+          embeddingBackend: queryRes.embeddingBackend,
+          retrievedChunks: queryRes.hits.length,
+          latencyMs: queryRes.latencyMs,
+          citations: ragRequest.include_citations === false ? [] : queryRes.citations,
+        };
+        ragSpan.end('ok', {
+          hits: queryRes.hits.length,
+          backend: queryRes.embeddingBackend,
+        });
+      } catch (ragErr) {
+        ragSpan.end('error');
+        const msg = ragErr instanceof Error ? ragErr.message : 'Knowledge retrieval failed.';
+        const status = msg.includes('Access denied')
+          ? 403
+          : msg.includes('not found')
+            ? 404
+            : 400;
+        res.status(status).json({
+          error: {
+            message: msg,
+            type: status === 403 ? 'permission_denied' : 'rag_retrieval_error',
+          },
+        });
+        return;
+      }
+    }
+
     const estPromptTokens = estimateTokensFromMessages(messages);
     const matchedTrigger = findMatchedComplexityTrigger(
-      messages,
+      rawMessages,
       config.routing.complexity_triggers
     );
 
@@ -1319,6 +1453,7 @@ export function createOpenAIRouter(): express.Router {
           reason,
           estPromptTokens,
           startTime,
+          ragMeta,
         });
         return;
       }
@@ -1339,6 +1474,7 @@ export function createOpenAIRouter(): express.Router {
           reason: 'Explicit cloud selection',
           estPromptTokens,
           startTime,
+          ragMeta,
         });
         return;
       }
@@ -1359,6 +1495,7 @@ export function createOpenAIRouter(): express.Router {
             reason,
             estPromptTokens,
             startTime,
+            ragMeta,
           });
         } catch (localErr) {
           const errMsg = localErr instanceof Error ? localErr.message : 'Local inference failed.';
@@ -1373,6 +1510,7 @@ export function createOpenAIRouter(): express.Router {
               reason: `Cloud fallback after local error (${requestedModel})`,
               estPromptTokens,
               startTime,
+              ragMeta,
             });
             return;
           }
@@ -1406,6 +1544,7 @@ export function createOpenAIRouter(): express.Router {
           reason,
           estPromptTokens,
           startTime,
+          ragMeta,
         });
         return;
       }
@@ -1422,6 +1561,7 @@ export function createOpenAIRouter(): express.Router {
             reason: `Prompt budget exceeded (${estPromptTokens} > ${config.routing.max_local_tokens} tok)`,
             estPromptTokens,
             startTime,
+            ragMeta,
           });
           return;
         }
@@ -1438,6 +1578,7 @@ export function createOpenAIRouter(): express.Router {
             reason: `Complexity trigger matched: "${matchedTrigger}"`,
             estPromptTokens,
             startTime,
+            ragMeta,
           });
           return;
         }
@@ -1459,6 +1600,7 @@ export function createOpenAIRouter(): express.Router {
               : `Under local token budget (${estPromptTokens} <= ${config.routing.max_local_tokens} tok)`,
           estPromptTokens,
           startTime,
+          ragMeta,
         });
       } catch (localErr) {
         if (config.routing.fallback_on_local_error) {
@@ -1476,6 +1618,7 @@ export function createOpenAIRouter(): express.Router {
             reason: fallbackReason,
             estPromptTokens,
             startTime,
+            ragMeta,
           });
           return;
         }

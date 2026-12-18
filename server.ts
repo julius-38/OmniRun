@@ -2,7 +2,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import next from 'next';
-import type { ApiKeyScope, OpsOverviewPayload, SecurityRole, UserQuotaLimits } from './lib/types';
+import type {
+  ApiKeyScope,
+  OpsOverviewPayload,
+  RagChunkingMode,
+  RagRetrievalMode,
+  SecurityRole,
+  UserQuotaLimits,
+} from './lib/types';
 import { benchmarkManager, BENCHMARK_PROMPTS } from './server/benchmarkManager';
 import {
   ensureConfigExists,
@@ -26,6 +33,7 @@ import {
   listBackups,
   restoreBackup,
 } from './server/opsManager';
+import { ragManager } from './server/ragManager';
 import { createOpenAIRouter, isCloudAvailable } from './server/router';
 import { scratchManager } from './server/scratchManager';
 import {
@@ -95,6 +103,59 @@ function extractMultipartFile(
     offset = nextBoundary;
   }
   return null;
+}
+
+function extractMultipartFiles(
+  contentTypeHeader: string | undefined,
+  rawBody: Buffer
+): Array<{ filename: string; content: string }> {
+  const results: Array<{ filename: string; content: string }> = [];
+  if (!contentTypeHeader) return results;
+  const match = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentTypeHeader);
+  const boundary = match?.[1] || match?.[2];
+  if (!boundary) return results;
+
+  const boundaryBuf = Buffer.from(`--${boundary}`);
+  const headerSep = Buffer.from('\r\n\r\n');
+  let offset = rawBody.indexOf(boundaryBuf);
+  while (offset !== -1) {
+    const partStart = offset + boundaryBuf.length;
+    if (rawBody.subarray(partStart, partStart + 2).equals(Buffer.from('--'))) {
+      break;
+    }
+    const contentStart = rawBody.subarray(partStart, partStart + 2).equals(Buffer.from('\r\n'))
+      ? partStart + 2
+      : partStart;
+    const nextBoundary = rawBody.indexOf(boundaryBuf, contentStart);
+    if (nextBoundary === -1) break;
+
+    const partBuf = rawBody.subarray(contentStart, nextBoundary);
+    const sepIdx = partBuf.indexOf(headerSep);
+    if (sepIdx !== -1) {
+      const headersText = partBuf.subarray(0, sepIdx).toString('utf8');
+      const dispositionLine = headersText
+        .split('\r\n')
+        .find((line) => /^content-disposition:/i.test(line));
+      if (dispositionLine) {
+        const filenameMatch = /(?:^|[;\s])filename="([^"]*)"/i.exec(dispositionLine);
+        if (filenameMatch?.[1]) {
+          let bodySlice = partBuf.subarray(sepIdx + 4);
+          if (
+            bodySlice.length >= 2 &&
+            bodySlice.subarray(bodySlice.length - 2).equals(Buffer.from('\r\n'))
+          ) {
+            bodySlice = bodySlice.subarray(0, bodySlice.length - 2);
+          }
+          results.push({
+            filename: filenameMatch[1],
+            content: bodySlice.toString('utf8'),
+          });
+        }
+      }
+    }
+    offset = nextBoundary;
+  }
+  return results;
 }
 
 const dev = !process.argv.includes('--prod') && process.env.NODE_ENV !== 'production';
@@ -2157,6 +2218,371 @@ async function bootstrap(): Promise<void> {
       new Error('Manual diagnostic snapshot requested by operator')
     );
     res.status(201).json({ report, crashes: observability.listCrashReports(30) });
+  });
+
+  // --- Local Knowledge Base & Hybrid RAG Endpoints ---
+  app.get('/api/rag/collections', (req: Request, res: Response) => {
+    try {
+      const collections = ragManager.listCollections(getAuthCtx(req));
+      res.json({ collections });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to list knowledge collections.',
+      });
+    }
+  });
+
+  app.post('/api/rag/collections', (req: Request, res: Response) => {
+    if (
+      !requireAccess(req, res, {
+        minRole: 'operator',
+        action: 'rag.collections.create',
+        resource: 'rag-collections',
+      })
+    ) {
+      return;
+    }
+    const body = (req.body ?? {}) as {
+      id?: unknown;
+      name?: unknown;
+      description?: unknown;
+      shared?: unknown;
+      chunkingMode?: unknown;
+    };
+    const chunkingMode: RagChunkingMode =
+      body.chunkingMode === 'code' ||
+      body.chunkingMode === 'markdown' ||
+      body.chunkingMode === 'fixed'
+        ? body.chunkingMode
+        : 'auto';
+    try {
+      const collection = ragManager.createCollection(
+        {
+          id: typeof body.id === 'string' ? body.id : undefined,
+          name: typeof body.name === 'string' ? body.name : '',
+          description: typeof body.description === 'string' ? body.description : undefined,
+          shared: typeof body.shared === 'boolean' ? body.shared : true,
+          chunkingMode,
+        },
+        getAuthCtx(req)
+      );
+      securityManager.recordAudit({
+        actor: getAuthCtx(req),
+        action: 'rag.collections.create',
+        resource: `rag:${collection.id}`,
+        outcome: 'allow',
+        ip: getClientIp(req),
+      });
+      res.status(201).json({ collection });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to create collection.',
+      });
+    }
+  });
+
+  app.get('/api/rag/collections/:id', (req: Request, res: Response) => {
+    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const id = decodeURIComponent(rawId || '');
+    try {
+      const detail = ragManager.getCollectionDetail(id, getAuthCtx(req));
+      res.json(detail);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load collection.';
+      const status = msg.includes('Access denied') ? 403 : msg.includes('not found') ? 404 : 400;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/rag/collections/:id', (req: Request, res: Response) => {
+    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const id = decodeURIComponent(rawId || '');
+    if (
+      !requireAccess(req, res, {
+        minRole: 'operator',
+        action: 'rag.collections.delete',
+        resource: `rag:${id}`,
+      })
+    ) {
+      return;
+    }
+    try {
+      ragManager.deleteCollection(id, getAuthCtx(req));
+      securityManager.recordAudit({
+        actor: getAuthCtx(req),
+        action: 'rag.collections.delete',
+        resource: `rag:${id}`,
+        outcome: 'allow',
+        ip: getClientIp(req),
+      });
+      res.json({ ok: true, id });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete collection.';
+      const status = msg.includes('permission') ? 403 : msg.includes('not found') ? 404 : 400;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post(
+    '/api/rag/collections/:id/documents',
+    express.raw({ type: 'multipart/form-data', limit: '25mb' }),
+    async (req: Request, res: Response) => {
+      const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+      const id = decodeURIComponent(rawId || '');
+      if (
+        !requireAccess(req, res, {
+          minRole: 'operator',
+          action: 'rag.documents.upsert',
+          resource: `rag:${id}`,
+        })
+      ) {
+        return;
+      }
+      try {
+        const docs: Array<{
+          relativePath: string;
+          content: string;
+          language?: string;
+          sourceType?: 'upload' | 'note';
+        }> = [];
+        let chunkingModeOverride: RagChunkingMode | undefined;
+
+        if (Buffer.isBuffer(req.body)) {
+          const uploaded = extractMultipartFiles(req.headers['content-type'], req.body);
+          for (const f of uploaded) {
+            docs.push({
+              relativePath: f.filename,
+              content: f.content,
+              sourceType: 'upload',
+            });
+          }
+        } else if (req.body && typeof req.body === 'object') {
+          const body = req.body as {
+            documents?: unknown;
+            relativePath?: unknown;
+            filename?: unknown;
+            content?: unknown;
+            language?: unknown;
+            sourceType?: unknown;
+            chunkingMode?: unknown;
+          };
+          if (
+            body.chunkingMode === 'auto' ||
+            body.chunkingMode === 'code' ||
+            body.chunkingMode === 'markdown' ||
+            body.chunkingMode === 'fixed'
+          ) {
+            chunkingModeOverride = body.chunkingMode;
+          }
+          if (Array.isArray(body.documents)) {
+            for (const item of body.documents) {
+              if (!item || typeof item !== 'object') continue;
+              const rec = item as Record<string, unknown>;
+              const rel =
+                typeof rec.relativePath === 'string'
+                  ? rec.relativePath
+                  : typeof rec.filename === 'string'
+                    ? rec.filename
+                    : '';
+              const content = typeof rec.content === 'string' ? rec.content : '';
+              if (rel && content.trim()) {
+                docs.push({
+                  relativePath: rel,
+                  content,
+                  language: typeof rec.language === 'string' ? rec.language : undefined,
+                  sourceType: rec.sourceType === 'note' ? 'note' : 'upload',
+                });
+              }
+            }
+          } else if (typeof body.content === 'string' && body.content.trim()) {
+            const rel =
+              typeof body.relativePath === 'string'
+                ? body.relativePath
+                : typeof body.filename === 'string'
+                  ? body.filename
+                  : 'note.md';
+            docs.push({
+              relativePath: rel,
+              content: body.content,
+              language: typeof body.language === 'string' ? body.language : undefined,
+              sourceType: body.sourceType === 'note' ? 'note' : 'upload',
+            });
+          }
+        }
+
+        if (docs.length === 0) {
+          res.status(400).json({ error: 'Provide at least one non-empty document to ingest.' });
+          return;
+        }
+
+        const result = await ragManager.upsertDocuments(
+          id,
+          docs,
+          getAuthCtx(req),
+          chunkingModeOverride
+        );
+        securityManager.recordAudit({
+          actor: getAuthCtx(req),
+          action: 'rag.documents.upsert',
+          resource: `rag:${id}`,
+          outcome: 'allow',
+          ip: getClientIp(req),
+          detail: `added=${result.added}, updated=${result.updated}, unchanged=${result.unchanged}`,
+        });
+        res.status(201).json(result);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to ingest documents.';
+        const status = msg.includes('permission') ? 403 : msg.includes('not found') ? 404 : 400;
+        res.status(status).json({ error: msg });
+      }
+    }
+  );
+
+  app.delete('/api/rag/collections/:id/documents/:docId', (req: Request, res: Response) => {
+    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const rawDocId = Array.isArray(req.params.docId) ? req.params.docId[0] : req.params.docId;
+    const id = decodeURIComponent(rawId || '');
+    const docId = decodeURIComponent(rawDocId || '');
+    if (
+      !requireAccess(req, res, {
+        minRole: 'operator',
+        action: 'rag.documents.delete',
+        resource: `rag:${id}/${docId}`,
+      })
+    ) {
+      return;
+    }
+    try {
+      const collection = ragManager.deleteDocument(id, docId, getAuthCtx(req));
+      securityManager.recordAudit({
+        actor: getAuthCtx(req),
+        action: 'rag.documents.delete',
+        resource: `rag:${id}/${docId}`,
+        outcome: 'allow',
+        ip: getClientIp(req),
+      });
+      res.json({ ok: true, collection });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete document.';
+      const status = msg.includes('permission') ? 403 : msg.includes('not found') ? 404 : 400;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post('/api/rag/collections/:id/index-folder', async (req: Request, res: Response) => {
+    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const id = decodeURIComponent(rawId || '');
+    if (
+      !requireAccess(req, res, {
+        minRole: 'operator',
+        scope: 'models',
+        action: 'rag.folder.index',
+        resource: `rag:${id}`,
+      })
+    ) {
+      return;
+    }
+    const body = (req.body ?? {}) as { folderPath?: unknown; chunkingMode?: unknown };
+    const folderPath = typeof body.folderPath === 'string' ? body.folderPath : '';
+    const chunkingModeOverride: RagChunkingMode | undefined =
+      body.chunkingMode === 'auto' ||
+      body.chunkingMode === 'code' ||
+      body.chunkingMode === 'markdown' ||
+      body.chunkingMode === 'fixed'
+        ? body.chunkingMode
+        : undefined;
+    try {
+      const result = await ragManager.indexFolder(
+        id,
+        folderPath,
+        getAuthCtx(req),
+        chunkingModeOverride
+      );
+      securityManager.recordAudit({
+        actor: getAuthCtx(req),
+        action: 'rag.folder.index',
+        resource: `rag:${id}`,
+        outcome: 'allow',
+        ip: getClientIp(req),
+        detail: `folder=${result.folderPath}, added=${result.added}, updated=${result.updated}, removed=${result.removed}`,
+      });
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to index local folder.';
+      const status = msg.includes('permission') ? 403 : msg.includes('not found') ? 404 : 400;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post('/api/rag/collections/:id/sync', async (req: Request, res: Response) => {
+    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const id = decodeURIComponent(rawId || '');
+    if (
+      !requireAccess(req, res, {
+        minRole: 'operator',
+        scope: 'models',
+        action: 'rag.folder.sync',
+        resource: `rag:${id}`,
+      })
+    ) {
+      return;
+    }
+    try {
+      const result = await ragManager.syncLinkedFolder(id, getAuthCtx(req));
+      securityManager.recordAudit({
+        actor: getAuthCtx(req),
+        action: 'rag.folder.sync',
+        resource: `rag:${id}`,
+        outcome: 'allow',
+        ip: getClientIp(req),
+        detail: `added=${result.added}, updated=${result.updated}, unchanged=${result.unchanged}, removed=${result.removed}`,
+      });
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to sync folder.';
+      const status = msg.includes('permission') ? 403 : msg.includes('not found') ? 404 : 400;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post('/api/rag/collections/:id/query', async (req: Request, res: Response) => {
+    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const id = decodeURIComponent(rawId || '');
+    if (
+      !requireAccess(req, res, {
+        minRole: 'member',
+        action: 'rag.query',
+        resource: `rag:${id}`,
+      })
+    ) {
+      return;
+    }
+    const body = (req.body ?? {}) as {
+      query?: unknown;
+      topK?: unknown;
+      mode?: unknown;
+      minScore?: unknown;
+    };
+    const query = typeof body.query === 'string' ? body.query : '';
+    const mode: RagRetrievalMode =
+      body.mode === 'bm25' || body.mode === 'dense' || body.mode === 'hybrid'
+        ? body.mode
+        : 'hybrid';
+    try {
+      const result = await ragManager.queryCollection({
+        collectionId: id,
+        query,
+        topK: typeof body.topK === 'number' ? body.topK : 6,
+        mode,
+        minScore: typeof body.minScore === 'number' ? body.minScore : 0,
+        actor: getAuthCtx(req),
+      });
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to query collection.';
+      const status = msg.includes('Access denied') ? 403 : msg.includes('not found') ? 404 : 400;
+      res.status(status).json({ error: msg });
+    }
   });
 
   app.use('/v1', createOpenAIRouter());

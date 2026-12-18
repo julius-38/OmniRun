@@ -2,6 +2,7 @@
 
 import {
   Activity,
+  BookOpen,
   Check,
   ChevronDown,
   Cpu,
@@ -28,7 +29,15 @@ import {
 } from '@/lib/theme';
 import type { RuntimeMode, SecurityUserView } from '@/lib/types';
 
-export type ActiveTab = 'dashboard' | 'benchmark' | 'train' | 'build' | 'ops' | 'yaml' | 'security';
+export type ActiveTab =
+  | 'dashboard'
+  | 'knowledge'
+  | 'benchmark'
+  | 'train'
+  | 'build'
+  | 'ops'
+  | 'yaml'
+  | 'security';
 
 interface HeaderBarProps {
   runtimeMode: RuntimeMode;
@@ -150,6 +159,18 @@ export function HeaderBar({
           >
             <LayoutDashboard className="h-3.5 w-3.5 shrink-0" />
             Workspace
+          </button>
+          <button
+            type="button"
+            onClick={() => onTabChange('knowledge')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+              activeTab === 'knowledge'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-subtle)]'
+                : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <BookOpen className="h-3.5 w-3.5 shrink-0" />
+            Knowledge
           </button>
           <button
             type="button"

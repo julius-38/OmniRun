@@ -29,12 +29,14 @@ interface AuthGateProps {
 }
 
 export function AuthGate({ setupRequired, network, onAuthenticated }: AuthGateProps) {
-  const [username, setUsername] = useState(setupRequired ? 'admin' : '');
+  const [usernameInput, setUsernameInput] = useState<string | null>(null);
   const [displayName, setDisplayName] = useState('Administrator');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const username = usernameInput ?? (setupRequired ? 'admin' : '');
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -211,7 +213,7 @@ export function AuthGate({ setupRequired, network, onAuthenticated }: AuthGatePr
             <input
               type="text"
               value={username}
-              onChange={(e) => setUsername(e.target.value)}
+              onChange={(e) => setUsernameInput(e.target.value)}
               autoComplete="username"
               placeholder="admin"
               required

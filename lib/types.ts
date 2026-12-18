@@ -319,6 +319,14 @@ export interface OmniRunMeta {
   reason: string;
   latency_ms: number;
   tokens_per_sec: number;
+  rag?: {
+    collection: string;
+    mode: RagRetrievalMode;
+    embeddingBackend: RagEmbeddingBackend;
+    retrievedChunks: number;
+    latencyMs: number;
+    citations: RagCitation[];
+  };
 }
 
 export interface TelemetryEntry {
@@ -1067,6 +1075,110 @@ export interface OpsOverviewPayload {
   backups: BackupManifest[];
   crashes: CrashReportEntry[];
   updateCheck: UpdateCheckResult | null;
+}
+
+// --- Local Knowledge Base & Hybrid RAG Types ---
+
+export type RagChunkingMode = 'auto' | 'code' | 'markdown' | 'fixed';
+export type RagRetrievalMode = 'hybrid' | 'dense' | 'bm25';
+export type RagEmbeddingBackend = 'llama-local' | 'gemini-embedding' | 'hashed-projection';
+
+export interface RagCitation {
+  index: number;
+  chunkId: string;
+  documentId: string;
+  relativePath: string;
+  language: string;
+  symbolName: string | null;
+  startLine: number;
+  endLine: number;
+  score: number;
+  excerpt: string;
+}
+
+export interface OmniRunRagRequestOptions {
+  collection: string;
+  top_k?: number;
+  mode?: RagRetrievalMode;
+  min_score?: number;
+  include_citations?: boolean;
+  max_context_tokens?: number;
+}
+
+export interface RagDocumentInfo {
+  id: string;
+  relativePath: string;
+  language: string;
+  sourceType: 'folder' | 'upload' | 'note';
+  sizeBytes: number;
+  contentHash: string;
+  chunkCount: number;
+  updatedAt: string;
+}
+
+export interface RagCollectionSummary {
+  id: string;
+  name: string;
+  description: string;
+  ownerId: string;
+  ownerUsername: string;
+  shared: boolean;
+  chunkingMode: RagChunkingMode;
+  linkedFolderPath: string | null;
+  lastSyncedAt: string | null;
+  embeddingBackend: RagEmbeddingBackend;
+  embeddingDims: number;
+  documentCount: number;
+  chunkCount: number;
+  totalBytes: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RagCollectionDetailPayload {
+  collection: RagCollectionSummary;
+  documents: RagDocumentInfo[];
+}
+
+export interface RagSearchHit {
+  rank: number;
+  chunkId: string;
+  documentId: string;
+  relativePath: string;
+  language: string;
+  symbolName: string | null;
+  startLine: number;
+  endLine: number;
+  text: string;
+  tokenEstimate: number;
+  score: number;
+  bm25Score: number;
+  vectorScore: number;
+}
+
+export interface RagQueryResponse {
+  collectionId: string;
+  query: string;
+  mode: RagRetrievalMode;
+  embeddingBackend: RagEmbeddingBackend;
+  latencyMs: number;
+  totalChunksSearched: number;
+  hits: RagSearchHit[];
+  citations: RagCitation[];
+}
+
+export interface RagFolderIndexResult {
+  collectionId: string;
+  folderPath: string;
+  added: number;
+  updated: number;
+  unchanged: number;
+  removed: number;
+  skipped: number;
+  totalDocuments: number;
+  totalChunks: number;
+  embeddingBackend: RagEmbeddingBackend;
+  durationMs: number;
 }
 
 
