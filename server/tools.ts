@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -6,8 +7,12 @@ import path from 'node:path';
 import type {
   BuiltinToolId,
   CustomWebhookTool,
+  ExtractedTable,
   OpenToolDescriptor,
+  PlaywrightBrowseOutput,
   PlaywrightStatus,
+  RssFeedItem,
+  RssFeedOutput,
   ToolExecutionResult,
   ToolsRegistryPayload,
 } from '../lib/types';
@@ -15,6 +20,62 @@ import { getConfig, getDefaultToolsConfig } from './config';
 
 const MAX_RESPONSE_BYTES = 1_500_000;
 const DEFAULT_FETCH_TIMEOUT_MS = 12_000;
+const SCREENSHOTS_DIR = path.resolve(process.cwd(), 'data', 'screenshots');
+const SAFE_SCREENSHOT_NAME_RE = /^[a-zA-Z0-9._-]+\.png$/;
+
+export function resolveSafeScreenshotPath(filename: string): string | null {
+  const clean = filename.trim();
+  if (!SAFE_SCREENSHOT_NAME_RE.test(clean)) return null;
+  const resolved = path.resolve(SCREENSHOTS_DIR, clean);
+  if (!resolved.startsWith(SCREENSHOTS_DIR + path.sep)) {
+    return null;
+  }
+  return resolved;
+}
+
+function pruneOldScreenshots(maxFiles = 40): void {
+  try {
+    if (!fs.existsSync(SCREENSHOTS_DIR)) return;
+    const files = fs
+      .readdirSync(SCREENSHOTS_DIR)
+      .filter((f) => SAFE_SCREENSHOT_NAME_RE.test(f))
+      .map((f) => {
+        const full = path.join(SCREENSHOTS_DIR, f);
+        return { full, mtime: fs.statSync(full).mtimeMs };
+      })
+      .sort((a, b) => b.mtime - a.mtime);
+    for (const stale of files.slice(maxFiles)) {
+      try {
+        fs.unlinkSync(stale.full);
+      } catch {
+        // ignore unlink errors
+      }
+    }
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+function allocateScreenshotTarget(): {
+  filename: string;
+  absPath: string;
+  relPath: string;
+  publicUrl: string;
+} {
+  fs.mkdirSync(SCREENSHOTS_DIR, { recursive: true });
+  pruneOldScreenshots(39);
+  const filename = `pw-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.png`;
+  const absPath = resolveSafeScreenshotPath(filename);
+  if (!absPath) {
+    throw new Error('Failed to allocate safe local screenshot path.');
+  }
+  return {
+    filename,
+    absPath,
+    relPath: `data/screenshots/${filename}`,
+    publicUrl: `/api/tools/screenshots/${encodeURIComponent(filename)}`,
+  };
+}
 
 function isPrivateOrBlockedIp(ip: string): boolean {
   const clean = ip.replace(/^::ffff:/i, '');
@@ -363,7 +424,7 @@ const BUILTIN_CATALOG: Array<{
     id: 'rss_read',
     displayName: 'RSS / Atom Feed Reader',
     description:
-      'Read live headlines, publish dates, links, and summaries from any RSS 2.0 or Atom feed URL or configured RSS preset.',
+      'Parse live RSS 2.0 and Atom 1.0 feeds to query recent articles, filter by topic keyword or time window, and return headlines, authors, categories, dates, links, and summaries for summarization.',
     category: 'data',
     parameters: [
       {
@@ -379,10 +440,22 @@ const BUILTIN_CATALOG: Array<{
         description: 'Optional configured RSS preset label (e.g. "Hacker News")',
       },
       {
+        name: 'query',
+        type: 'string',
+        required: false,
+        description: 'Optional keyword or phrase to filter matching feed articles',
+      },
+      {
+        name: 'since_hours',
+        type: 'number',
+        required: false,
+        description: 'Optional recency filter (e.g. 24 for articles from the last 24 hours)',
+      },
+      {
         name: 'limit',
         type: 'number',
         required: false,
-        description: 'Number of feed items to return (default 8)',
+        description: 'Number of feed items to return (1-25, default 8)',
       },
     ],
   },
@@ -390,7 +463,7 @@ const BUILTIN_CATALOG: Array<{
     id: 'playwright_browse',
     displayName: 'Playwright Browser',
     description:
-      'Open a public webpage in a real local headless Chromium browser (Playwright) to render JavaScript apps, read page text/links, or click/fill elements.',
+      'Automate a local headless Chromium browser (Playwright) to open pages, extract structured HTML tables as JSON, capture local PNG page screenshots, read rendered text/links, or click/fill elements.',
     category: 'browser',
     parameters: [
       {
@@ -403,19 +476,33 @@ const BUILTIN_CATALOG: Array<{
         name: 'action',
         type: 'string',
         required: false,
-        description: '"read" (default), "click", or "fill"',
+        description:
+          '"read" (default), "extract_tables", "screenshot", "click", or "fill"',
       },
       {
         name: 'selector',
         type: 'string',
         required: false,
-        description: 'Optional CSS selector for click or fill action',
+        description:
+          'Optional CSS selector (target element/table for click, fill, extract_tables, or screenshot)',
       },
       {
         name: 'text',
         type: 'string',
         required: false,
         description: 'Text to type when action is "fill"',
+      },
+      {
+        name: 'full_page',
+        type: 'boolean',
+        required: false,
+        description: 'Capture full scrollable page when taking a screenshot (default false)',
+      },
+      {
+        name: 'screenshot',
+        type: 'boolean',
+        required: false,
+        description: 'Also save a local PNG screenshot during read/extract_tables/click/fill',
       },
     ],
   },
@@ -767,26 +854,211 @@ async function runFetchUrlTool(args: Record<string, unknown>): Promise<{
   };
 }
 
-function extractXmlTag(block: string, tagNames: string[]): string {
+function unwrapCdata(raw: string): string {
+  return raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
+}
+
+function cleanXmlText(raw: string, decodeHtmlTwice = false): string {
+  let s = unwrapCdata(raw)
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<\/?[a-zA-Z][^>]*>/g, ' ');
+  s = decodeHtmlEntities(s);
+  if (decodeHtmlTwice) {
+    s = s.replace(/<\/?[a-zA-Z][^>]*>/g, ' ');
+    s = decodeHtmlEntities(s);
+  }
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+function extractXmlTag(
+  block: string,
+  tagNames: string[],
+  options: { decodeHtmlTwice?: boolean } = {}
+): string {
   for (const tag of tagNames) {
-    const regex = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'i');
+    const escapedTag = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(
+      `<${escapedTag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${escapedTag}>`,
+      'i'
+    );
     const m = regex.exec(block);
     if (m) {
-      return decodeHtmlEntities(m[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+      const cleaned = cleanXmlText(m[1], options.decodeHtmlTwice);
+      if (cleaned) return cleaned;
     }
   }
   return '';
 }
 
-function extractAtomLink(block: string): string {
-  const attrMatch = /<link[^>]*href=["']([^"']+)["'][^>]*\/?>/i.exec(block);
-  if (attrMatch) return decodeHtmlEntities(attrMatch[1].trim());
-  return extractXmlTag(block, ['link']);
+function extractXmlCategories(block: string): string[] {
+  const seen = new Set<string>();
+  const categories: string[] = [];
+
+  for (const m of block.matchAll(/<category\b([^>]*)>([\s\S]*?)<\/category>/gi)) {
+    const attrs = m[1] || '';
+    const termMatch = /\bterm=["']([^"']+)["']/i.exec(attrs);
+    const labelMatch = /\blabel=["']([^"']+)["']/i.exec(attrs);
+    const val = cleanXmlText(labelMatch?.[1] || termMatch?.[1] || m[2]);
+    if (val && !seen.has(val.toLowerCase())) {
+      seen.add(val.toLowerCase());
+      categories.push(val);
+    }
+  }
+
+  for (const m of block.matchAll(/<category\b([^>]*)\/>/gi)) {
+    const attrs = m[1] || '';
+    const labelMatch = /\blabel=["']([^"']+)["']/i.exec(attrs);
+    const termMatch = /\bterm=["']([^"']+)["']/i.exec(attrs);
+    const val = cleanXmlText(labelMatch?.[1] || termMatch?.[1] || '');
+    if (val && !seen.has(val.toLowerCase())) {
+      seen.add(val.toLowerCase());
+      categories.push(val);
+    }
+  }
+
+  return categories.slice(0, 6);
+}
+
+function resolveSafeFeedLink(rawHref: string, baseUrl: string): string {
+  const trimmed = decodeHtmlEntities(rawHref.trim());
+  if (!trimmed) return '';
+  try {
+    const resolved = new URL(trimmed, baseUrl);
+    if (resolved.protocol === 'http:' || resolved.protocol === 'https:') {
+      return resolved.toString();
+    }
+  } catch {
+    // ignore invalid links
+  }
+  return '';
+}
+
+function extractFeedLink(block: string, baseUrl: string): string {
+  const linkTags = Array.from(block.matchAll(/<link\b([^>]*)(?:\/>|>([\s\S]*?)<\/link>)/gi));
+  let fallbackHref = '';
+
+  for (const tag of linkTags) {
+    const attrs = tag[1] || '';
+    const inner = tag[2] || '';
+    const hrefMatch = /\bhref=["']([^"']+)["']/i.exec(attrs);
+    const relMatch = /\brel=["']([^"']+)["']/i.exec(attrs);
+    const rel = (relMatch?.[1] || '').toLowerCase();
+
+    const candidate = hrefMatch?.[1] || cleanXmlText(inner);
+    if (!candidate) continue;
+
+    const resolved = resolveSafeFeedLink(candidate, baseUrl);
+    if (!resolved) continue;
+
+    if (!rel || rel === 'alternate') {
+      return resolved;
+    }
+    if (rel !== 'self' && rel !== 'edit' && !fallbackHref) {
+      fallbackHref = resolved;
+    }
+  }
+
+  const guid = extractXmlTag(block, ['guid', 'id']);
+  if (guid && /^https?:\/\//i.test(guid)) {
+    return resolveSafeFeedLink(guid, baseUrl);
+  }
+  return fallbackHref;
+}
+
+function toIsoTimestamp(rawDate: string): string | undefined {
+  if (!rawDate) return undefined;
+  const ms = Date.parse(rawDate);
+  if (!Number.isFinite(ms)) return undefined;
+  return new Date(ms).toISOString();
+}
+
+export function parseRssOrAtomFeed(
+  xml: string,
+  feedUrl: string
+): {
+  feedFormat: 'rss' | 'atom';
+  feedTitle: string;
+  feedDescription?: string;
+  feedLink?: string;
+  items: RssFeedItem[];
+} {
+  const isAtom = /<feed(?:\s|>)/i.test(xml) && /<entry(?:\s|>)/i.test(xml);
+  const feedFormat: 'rss' | 'atom' = isAtom ? 'atom' : 'rss';
+
+  const headerChunk = xml.split(/<(?:item|entry)[\s>]/i)[0] || xml;
+  const feedTitle = extractXmlTag(headerChunk, ['title']);
+  const feedDescription =
+    extractXmlTag(headerChunk, ['description', 'subtitle', 'tagline'], {
+      decodeHtmlTwice: true,
+    }).slice(0, 280) || undefined;
+  const feedLink = extractFeedLink(headerChunk, feedUrl) || undefined;
+
+  const rawBlocks = isAtom
+    ? Array.from(xml.matchAll(/<entry(?:\s[^>]*)?>([\s\S]*?)<\/entry>/gi))
+    : Array.from(xml.matchAll(/<item(?:\s[^>]*)?>([\s\S]*?)<\/item>/gi));
+
+  const parsedItems: Array<{ item: RssFeedItem; ts: number; idx: number }> = [];
+
+  rawBlocks.forEach((m, idx) => {
+    const block = m[1];
+    const title = extractXmlTag(block, ['title']);
+    const link = extractFeedLink(block, feedUrl);
+    const published = extractXmlTag(block, [
+      'pubDate',
+      'published',
+      'updated',
+      'dc:date',
+      'date',
+    ]);
+    const publishedIso = toIsoTimestamp(published);
+    const authorBlockMatch = /<author\b[^>]*>([\s\S]*?)<\/author>/i.exec(block);
+    const author =
+      (authorBlockMatch ? extractXmlTag(authorBlockMatch[1], ['name']) : '') ||
+      extractXmlTag(block, ['dc:creator', 'author', 'creator']) ||
+      undefined;
+    const categories = extractXmlCategories(block);
+    const summary = extractXmlTag(
+      block,
+      ['summary', 'description', 'content:encoded', 'content'],
+      { decodeHtmlTwice: true }
+    ).slice(0, 420);
+
+    if (title || link) {
+      parsedItems.push({
+        item: {
+          title: title || '(untitled)',
+          link,
+          published,
+          ...(publishedIso ? { publishedIso } : {}),
+          ...(author ? { author } : {}),
+          ...(categories.length > 0 ? { categories } : {}),
+          summary,
+        },
+        ts: publishedIso ? Date.parse(publishedIso) : Number.NEGATIVE_INFINITY,
+        idx,
+      });
+    }
+  });
+
+  parsedItems.sort((a, b) => {
+    if (Number.isFinite(a.ts) && Number.isFinite(b.ts) && a.ts !== b.ts) {
+      return b.ts - a.ts;
+    }
+    return a.idx - b.idx;
+  });
+
+  return {
+    feedFormat,
+    feedTitle,
+    feedDescription,
+    feedLink,
+    items: parsedItems.map((entry) => entry.item),
+  };
 }
 
 async function runRssReadTool(args: Record<string, unknown>): Promise<{
   summary: string;
-  output: unknown;
+  output: RssFeedOutput;
 }> {
   const toolsCfg = getConfig().tools ?? getDefaultToolsConfig();
   let targetUrl = String(args.url ?? '').trim();
@@ -813,68 +1085,213 @@ async function runRssReadTool(args: Record<string, unknown>): Promise<{
   }
 
   const safeUrl = await assertSafePublicUrl(targetUrl);
-  const limit = Math.min(20, Math.max(1, Number(args.limit ?? 8) || 8));
+  const limit = Math.min(25, Math.max(1, Number(args.limit ?? 8) || 8));
+  const query = typeof args.query === 'string' ? args.query.trim() : '';
+  const sinceHoursRaw = Number(args.since_hours);
+  const sinceHours =
+    Number.isFinite(sinceHoursRaw) && sinceHoursRaw > 0 ? sinceHoursRaw : undefined;
 
   const res = await fetchTextBounded(safeUrl.toString(), {
-    headers: { Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml' },
+    headers: {
+      Accept:
+        'application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5',
+    },
   });
   if (!res.ok) {
     throw new Error(`Feed request returned HTTP ${res.status}.`);
   }
 
-  const xml = res.text;
-  const feedTitle = extractXmlTag(xml.split(/<(?:item|entry)[\s>]/i)[0] || xml, ['title']);
+  const parsed = parseRssOrAtomFeed(res.text, res.finalUrl || safeUrl.toString());
+  let filtered = parsed.items;
 
-  const items: Array<{ title: string; link: string; published: string; summary: string }> = [];
-  const itemMatches = [
-    ...xml.matchAll(/<item(?:\s[^>]*)?>([\s\S]*?)<\/item>/gi),
-    ...xml.matchAll(/<entry(?:\s[^>]*)?>([\s\S]*?)<\/entry>/gi),
-  ];
-
-  for (const m of itemMatches) {
-    if (items.length >= limit) break;
-    const block = m[1];
-    const title = extractXmlTag(block, ['title']);
-    const link = extractAtomLink(block);
-    const published = extractXmlTag(block, ['pubDate', 'published', 'updated', 'dc:date']);
-    const summary = extractXmlTag(block, ['description', 'summary', 'content']).slice(0, 280);
-    if (title || link) {
-      items.push({ title: title || '(untitled)', link, published, summary });
-    }
+  if (sinceHours !== undefined) {
+    const cutoffMs = Date.now() - sinceHours * 3600_000;
+    filtered = filtered.filter((item) => {
+      if (!item.publishedIso) return true;
+      const ts = Date.parse(item.publishedIso);
+      return Number.isFinite(ts) ? ts >= cutoffMs : true;
+    });
   }
 
+  if (query) {
+    const terms = query
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    filtered = filtered.filter((item) => {
+      const haystack = [
+        item.title,
+        item.summary,
+        item.author ?? '',
+        ...(item.categories ?? []),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return terms.every((term) => haystack.includes(term));
+    });
+  }
+
+  const items = filtered.slice(0, limit);
+  const titleLabel = parsed.feedTitle || safeUrl.hostname;
+  const queryNote = query ? ` matching "${query}"` : '';
+
   return {
-    summary: `Read ${items.length} items from ${feedTitle || safeUrl.hostname}`,
+    summary: `Read ${items.length} ${parsed.feedFormat.toUpperCase()} articles${queryNote} from ${titleLabel}`,
     output: {
-      feedTitle: feedTitle || safeUrl.hostname,
+      feedFormat: parsed.feedFormat,
+      feedTitle: titleLabel,
+      ...(parsed.feedDescription ? { feedDescription: parsed.feedDescription } : {}),
+      ...(parsed.feedLink ? { feedLink: parsed.feedLink } : {}),
       url: safeUrl.toString(),
+      ...(query ? { query } : {}),
+      ...(sinceHours !== undefined ? { sinceHours } : {}),
+      totalFeedItems: parsed.items.length,
+      matchedCount: filtered.length,
       itemCount: items.length,
       items,
     },
   };
 }
 
+export function extractTablesFromHtml(html: string, maxTables = 8): ExtractedTable[] {
+  const tables: ExtractedTable[] = [];
+  const tableRegex = /<table\b[^>]*>([\s\S]*?)<\/table>/gi;
+  let tableMatch: RegExpExecArray | null;
+
+  while ((tableMatch = tableRegex.exec(html)) !== null && tables.length < maxTables) {
+    const tableBody = tableMatch[1];
+    // Skip nested inner tables by ignoring fragments that start another table inside
+    const captionMatch = /<caption\b[^>]*>([\s\S]*?)<\/caption>/i.exec(tableBody);
+    const caption = captionMatch ? cleanXmlText(captionMatch[1]) : undefined;
+
+    const theadMatch = /<thead\b[^>]*>([\s\S]*?)<\/thead>/i.exec(tableBody);
+    const rawRows = Array.from(tableBody.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi));
+    if (rawRows.length === 0) continue;
+
+    const parseRowCells = (rowHtml: string): { cells: string[]; hasTh: boolean } => {
+      const cells: string[] = [];
+      let hasTh = false;
+      for (const cell of rowHtml.matchAll(/<(t[hd])\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)) {
+        if (cell[1].toLowerCase() === 'th') hasTh = true;
+        const text = cleanXmlText(cell[2]).slice(0, 200);
+        cells.push(text);
+        if (cells.length >= 16) break;
+      }
+      return { cells, hasTh };
+    };
+
+    const parsedRows = rawRows
+      .map((r) => parseRowCells(r[1]))
+      .filter((r) => r.cells.some((c) => c.length > 0));
+
+    if (parsedRows.length === 0) continue;
+
+    let headers: string[] = [];
+    let dataRows: string[][] = [];
+
+    if (theadMatch) {
+      const theadRows = Array.from(theadMatch[1].matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi))
+        .map((r) => parseRowCells(r[1]).cells)
+        .filter((cells) => cells.some((c) => c.length > 0));
+      if (theadRows.length > 0) {
+        headers = theadRows[theadRows.length - 1];
+      }
+    }
+
+    if (headers.length > 0) {
+      // Remove rows that match the thead rows
+      const tbodyMatch = /<tbody\b[^>]*>([\s\S]*?)<\/tbody>/i.exec(tableBody);
+      if (tbodyMatch) {
+        dataRows = Array.from(tbodyMatch[1].matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi))
+          .map((r) => parseRowCells(r[1]).cells)
+          .filter((cells) => cells.some((c) => c.length > 0));
+      } else {
+        const bodyWithoutHead = tableBody.replace(/<thead\b[^>]*>[\s\S]*?<\/thead>/gi, '');
+        dataRows = Array.from(bodyWithoutHead.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi))
+          .map((r) => parseRowCells(r[1]).cells)
+          .filter((cells) => cells.some((c) => c.length > 0));
+      }
+    } else if (parsedRows[0].hasTh || parsedRows.length >= 2) {
+      headers = parsedRows[0].cells;
+      dataRows = parsedRows.slice(1).map((r) => r.cells);
+    } else {
+      continue;
+    }
+
+    if (headers.length === 0 || (dataRows.length === 0 && parsedRows.length < 2)) {
+      continue;
+    }
+
+    const columnCount = Math.max(
+      headers.length,
+      ...dataRows.map((r) => r.length)
+    );
+    const boundedRows = dataRows.slice(0, 40).map((row) => {
+      const normalized = [...row];
+      while (normalized.length < columnCount) normalized.push('');
+      return normalized.slice(0, columnCount);
+    });
+    const normalizedHeaders = [...headers];
+    while (normalizedHeaders.length < columnCount) {
+      normalizedHeaders.push(`Column ${normalizedHeaders.length + 1}`);
+    }
+
+    tables.push({
+      ...(caption ? { caption } : {}),
+      headers: normalizedHeaders.slice(0, columnCount),
+      rows: boundedRows,
+      rowCount: boundedRows.length,
+      columnCount,
+    });
+  }
+
+  return tables;
+}
+
+function extractLinksFromHtml(
+  html: string,
+  baseUrl: string
+): Array<{ text: string; href: string }> {
+  const links: Array<{ text: string; href: string }> = [];
+  for (const m of html.matchAll(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+    if (links.length >= 12) break;
+    const text = cleanXmlText(m[2]).slice(0, 80);
+    const href = resolveSafeFeedLink(m[1], baseUrl);
+    if (text && href) {
+      links.push({ text, href });
+    }
+  }
+  return links;
+}
+
 async function runPlaywrightBrowseTool(args: Record<string, unknown>): Promise<{
   summary: string;
-  output: unknown;
+  output: PlaywrightBrowseOutput;
 }> {
   const rawUrl = String(args.url ?? args.input ?? '').trim();
   if (!rawUrl) {
     throw new Error('playwright_browse requires a "url" string.');
   }
   const safeUrl = await assertSafePublicUrl(rawUrl);
-  const action = String(args.action ?? 'read').toLowerCase();
+  const rawAction = String(args.action ?? 'read').trim().toLowerCase();
+  const action =
+    rawAction === 'tables' || rawAction === 'table'
+      ? 'extract_tables'
+      : rawAction;
   const selector = typeof args.selector === 'string' ? args.selector.trim() : '';
   const textToFill = typeof args.text === 'string' ? args.text : '';
+  const fullPage = args.full_page === true || args.fullPage === true;
+  const captureScreenshot =
+    action === 'screenshot' || args.screenshot === true;
   const waitMs = Math.min(5000, Math.max(0, Number(args.wait_ms ?? 500) || 500));
 
   const status = detectPlaywrightStatus();
   const toolsCfg = getConfig().tools ?? getDefaultToolsConfig();
 
   if (!status.available || !status.executablePath) {
-    if (action !== 'read') {
+    if (action !== 'read' && action !== 'extract_tables') {
       throw new Error(
-        `Playwright interactive action "${action}" requires a local Chromium/Chrome binary. ${status.message}`
+        `Playwright action "${action}" requires a local Chromium/Chrome binary. ${status.message}`
       );
     }
     const fallback = await fetchTextBounded(safeUrl.toString());
@@ -882,14 +1299,28 @@ async function runPlaywrightBrowseTool(args: Record<string, unknown>): Promise<{
       throw new Error(`Fallback HTTP fetch failed (${fallback.status}).`);
     }
     const parsed = stripHtmlToText(fallback.text);
+    const tables = extractTablesFromHtml(fallback.text);
+    const links = extractLinksFromHtml(fallback.text, fallback.finalUrl);
+    const tableNote =
+      tables.length > 0 ? `, extracted ${tables.length} table(s)` : '';
+
     return {
-      summary: `Read ${parsed.title || safeUrl.hostname} (HTTP fallback — local Chromium not installed)`,
+      summary:
+        action === 'extract_tables'
+          ? `Extracted ${tables.length} table(s) from ${parsed.title || safeUrl.hostname} (HTTP fallback)`
+          : `Read ${parsed.title || safeUrl.hostname}${tableNote} (HTTP fallback — local Chromium not installed)`,
       output: {
         engine: 'http-fallback',
-        notice: status.message,
+        action,
         url: fallback.finalUrl,
         title: parsed.title,
-        textExcerpt: parsed.text.slice(0, 5000),
+        notice: status.message,
+        tables,
+        textExcerpt:
+          action === 'extract_tables'
+            ? parsed.text.slice(0, 800)
+            : parsed.text.slice(0, 4000),
+        links,
       },
     };
   }
@@ -938,9 +1369,34 @@ async function runPlaywrightBrowseTool(args: Record<string, unknown>): Promise<{
       await page.locator(selector).first().fill(textToFill);
     }
 
+    let screenshotInfo:
+      | {
+          screenshotUrl: string;
+          screenshotFile: string;
+          screenshotBytes: number;
+          fullPage: boolean;
+        }
+      | undefined;
+
+    if (captureScreenshot) {
+      const target = allocateScreenshotTarget();
+      if (selector && action === 'screenshot') {
+        await page.locator(selector).first().screenshot({ path: target.absPath });
+      } else {
+        await page.screenshot({ path: target.absPath, fullPage });
+      }
+      const stat = fs.statSync(target.absPath);
+      screenshotInfo = {
+        screenshotUrl: target.publicUrl,
+        screenshotFile: target.relPath,
+        screenshotBytes: stat.size,
+        fullPage: selector && action === 'screenshot' ? false : fullPage,
+      };
+    }
+
     const title = await page.title();
     const finalUrl = page.url();
-    const pageData = await page.evaluate(() => {
+    const pageData = await page.evaluate((targetSelector: string) => {
       const bodyText = document.body?.innerText || '';
       const links = Array.from(document.querySelectorAll('a[href]'))
         .slice(0, 12)
@@ -949,22 +1405,126 @@ async function runPlaywrightBrowseTool(args: Record<string, unknown>): Promise<{
           href: (a as HTMLAnchorElement).href,
         }))
         .filter((l) => l.text && l.href.startsWith('http'));
+
+      let tableNodes: HTMLTableElement[] = [];
+      if (targetSelector) {
+        const scoped = document.querySelector(targetSelector);
+        if (scoped) {
+          if (scoped.tagName === 'TABLE') {
+            tableNodes = [scoped as HTMLTableElement];
+          } else {
+            tableNodes = Array.from(scoped.querySelectorAll('table'));
+          }
+        }
+      } else {
+        tableNodes = Array.from(document.querySelectorAll('table'));
+      }
+
+      const tables: Array<{
+        caption?: string;
+        headers: string[];
+        rows: string[][];
+        rowCount: number;
+        columnCount: number;
+      }> = [];
+
+      for (const tbl of tableNodes) {
+        if (tables.length >= 8) break;
+        const allRows = Array.from(tbl.querySelectorAll('tr'));
+        if (allRows.length === 0) continue;
+
+        const cleanCell = (el: Element): string =>
+          ((el as HTMLElement).innerText || el.textContent || '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 200);
+
+        const rowCells = (tr: Element): string[] =>
+          Array.from(tr.querySelectorAll(':scope > th, :scope > td'))
+            .slice(0, 16)
+            .map(cleanCell);
+
+        const theadRows = Array.from(tbl.querySelectorAll(':scope > thead > tr'))
+          .map(rowCells)
+          .filter((cells) => cells.some(Boolean));
+
+        let headers: string[] = [];
+        let bodyTrs: Element[] = [];
+
+        if (theadRows.length > 0) {
+          headers = theadRows[theadRows.length - 1];
+          const tbody = tbl.querySelector(':scope > tbody');
+          bodyTrs = tbody
+            ? Array.from(tbody.querySelectorAll(':scope > tr'))
+            : allRows.filter((tr) => !tr.closest('thead'));
+        } else {
+          const directRows = allRows.filter((tr) => tr.closest('table') === tbl);
+          if (directRows.length < 2) continue;
+          headers = rowCells(directRows[0]);
+          bodyTrs = directRows.slice(1);
+        }
+
+        const dataRows = bodyTrs
+          .map(rowCells)
+          .filter((cells) => cells.some(Boolean));
+
+        if (headers.length === 0 || dataRows.length === 0) continue;
+
+        const columnCount = Math.max(
+          headers.length,
+          ...dataRows.map((r) => r.length)
+        );
+        const normalizedHeaders = [...headers];
+        while (normalizedHeaders.length < columnCount) {
+          normalizedHeaders.push(`Column ${normalizedHeaders.length + 1}`);
+        }
+        const boundedRows = dataRows.slice(0, 40).map((r) => {
+          const copy = [...r];
+          while (copy.length < columnCount) copy.push('');
+          return copy.slice(0, columnCount);
+        });
+
+        const captionText = (tbl.querySelector('caption')?.textContent || '')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+        tables.push({
+          ...(captionText ? { caption: captionText } : {}),
+          headers: normalizedHeaders.slice(0, columnCount),
+          rows: boundedRows,
+          rowCount: boundedRows.length,
+          columnCount,
+        });
+      }
+
       return {
-        textExcerpt: bodyText.replace(/\n{3,}/g, '\n\n').trim().slice(0, 5000),
+        textExcerpt: bodyText.replace(/\n{3,}/g, '\n\n').trim(),
         links,
+        tables,
       };
-    });
+    }, selector);
 
     await context.close();
 
+    const textLimit = action === 'extract_tables' ? 800 : 4000;
+    const summaryParts = [`Playwright (${action}): ${title || finalUrl}`];
+    if (pageData.tables.length > 0) {
+      summaryParts.push(`${pageData.tables.length} table(s)`);
+    }
+    if (screenshotInfo) {
+      summaryParts.push(`screenshot saved (${screenshotInfo.screenshotFile})`);
+    }
+
     return {
-      summary: `Playwright (${action}): ${title || finalUrl}`,
+      summary: summaryParts.join(' · '),
       output: {
         engine: 'playwright-chromium',
         action,
         url: finalUrl,
         title,
-        textExcerpt: pageData.textExcerpt,
+        ...(screenshotInfo ?? {}),
+        tables: pageData.tables,
+        textExcerpt: pageData.textExcerpt.slice(0, textLimit),
         links: pageData.links,
       },
     };

@@ -65,6 +65,7 @@ import {
   selectPreferredBrowserVoice,
 } from '@/lib/voice';
 import { AnimeVoiceBot } from './AnimeVoiceBot';
+import { ToolResultPreview, hasStructuredToolPreview } from './ToolResultPreview';
 
 interface ChatTesterProps {
   runtimeMode: RuntimeMode;
@@ -340,16 +341,18 @@ function CodeBlock({
 
 const STARTER_PROMPTS = [
   {
+    label: 'Extract Table (Playwright)',
+    prompt:
+      'Use playwright_browse to extract tables from https://www.iana.org/assignments/http-status-codes/http-status-codes.xhtml and list the 2xx status codes.',
+  },
+  {
+    label: 'Query Live RSS Feed (Tool)',
+    prompt:
+      'Use rss_read to query recent Hacker News articles matching "AI" and summarize the top stories.',
+  },
+  {
     label: 'Live Weather & Time (Tool)',
     prompt: 'Check the current weather and local time in Tokyo right now.',
-  },
-  {
-    label: 'RSS & Web News (Tool)',
-    prompt: 'Read the top 5 headlines from the Hacker News RSS feed and summarize the AI stories.',
-  },
-  {
-    label: 'Fast Local / Flash Query',
-    prompt: 'Explain KV caching in transformer inference in 3 concise bullet points.',
   },
   {
     label: 'Complexity Trigger ("architect")',
@@ -2270,6 +2273,10 @@ export function ChatTester({
                                     </button>
                                   )}
                                 </div>
+                              )}
+
+                              {isCompleted && hasStructuredToolPreview(step.output) && (
+                                <ToolResultPreview output={step.output} />
                               )}
 
                               {obsOpen && step.output !== undefined && step.output !== null && (

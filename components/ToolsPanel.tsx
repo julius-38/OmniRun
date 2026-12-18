@@ -25,6 +25,7 @@ import type {
   ToolExecutionResult,
   ToolsRegistryPayload,
 } from '@/lib/types';
+import { ToolResultPreview } from './ToolResultPreview';
 
 interface ToolsPanelProps {
   registry: ToolsRegistryPayload | null;
@@ -36,7 +37,8 @@ const DEFAULT_TEST_ARGS: Record<string, string> = {
   web_search: '{"query": "llama.cpp latest release", "limit": 4}',
   fetch_url: '{"url": "https://example.com"}',
   rss_read: '{"preset": "Hacker News", "limit": 5}',
-  playwright_browse: '{"url": "https://example.com", "action": "read"}',
+  playwright_browse:
+    '{"url": "https://www.iana.org/assignments/http-status-codes/http-status-codes.xhtml", "action": "extract_tables"}',
   home_assistant: '{"action": "get_states"}',
 };
 
@@ -575,6 +577,74 @@ export function ToolsPanel({ registry, onConfigUpdated }: ToolsPanelProps) {
               </select>
             </div>
 
+            {(testToolId === 'playwright_browse' || testToolId === 'rss_read') && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {testToolId === 'playwright_browse' ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTestArgsJson(
+                          '{"url": "https://www.iana.org/assignments/http-status-codes/http-status-codes.xhtml", "action": "extract_tables"}'
+                        );
+                        setAwaitingConfirm(false);
+                      }}
+                      className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      Extract Tables
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTestArgsJson(
+                          '{"url": "https://example.com", "action": "screenshot", "full_page": false}'
+                        );
+                        setAwaitingConfirm(false);
+                      }}
+                      className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      Screenshot
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTestArgsJson('{"url": "https://example.com", "action": "read"}');
+                        setAwaitingConfirm(false);
+                      }}
+                      className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      Read Page
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTestArgsJson('{"preset": "Hacker News", "limit": 5}');
+                        setAwaitingConfirm(false);
+                      }}
+                      className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      Hacker News
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTestArgsJson(
+                          '{"preset": "Hacker News", "query": "AI", "limit": 5}'
+                        );
+                        setAwaitingConfirm(false);
+                      }}
+                      className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      Query &ldquo;AI&rdquo;
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+
             <textarea
               rows={2}
               value={testArgsJson}
@@ -646,6 +716,9 @@ export function ToolsPanel({ registry, onConfigUpdated }: ToolsPanelProps) {
                     {testResult.durationMs} ms
                   </span>
                 </div>
+                {testResult.ok && testResult.output ? (
+                  <ToolResultPreview output={testResult.output} />
+                ) : null}
                 <pre className="mt-2 max-h-40 overflow-auto text-[var(--text-secondary)]">
                   {JSON.stringify(testResult.output ?? testResult.error, null, 2)}
                 </pre>

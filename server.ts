@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import cors from 'cors';
 import express, { type Request, type Response } from 'express';
 import next from 'next';
@@ -7,7 +8,11 @@ import { llamaManager } from './server/llamaManager';
 import { scanOllamaModels } from './server/ollamaScanner';
 import { createOpenAIRouter, isCloudAvailable } from './server/router';
 import { buildTelemetryPayload } from './server/telemetry';
-import { executeOpenTool, getToolsRegistryPayload } from './server/tools';
+import {
+  executeOpenTool,
+  getToolsRegistryPayload,
+  resolveSafeScreenshotPath,
+} from './server/tools';
 import { synthesizeSpeechWithGemini, transcribeAudioWithGemini } from './server/voice';
 
 const dev = process.env.NODE_ENV !== 'production';
@@ -281,6 +286,21 @@ async function bootstrap(): Promise<void> {
         error: err instanceof Error ? err.message : 'Tool execution error.',
       });
     }
+  });
+
+  app.get('/api/tools/screenshots/:filename', (req: Request, res: Response) => {
+    const rawName = Array.isArray(req.params.filename)
+      ? req.params.filename[0]
+      : req.params.filename;
+    const resolved = resolveSafeScreenshotPath(rawName || '');
+    if (!resolved || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'Screenshot not found.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.sendFile(resolved);
   });
 
   app.use('/v1', createOpenAIRouter());

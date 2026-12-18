@@ -111,6 +111,53 @@ export interface ToolsRegistryPayload {
   webhooks: CustomWebhookTool[];
 }
 
+export interface ExtractedTable {
+  caption?: string;
+  headers: string[];
+  rows: string[][];
+  rowCount: number;
+  columnCount: number;
+}
+
+export interface PlaywrightBrowseOutput {
+  engine: 'playwright-chromium' | 'http-fallback';
+  action: string;
+  url: string;
+  title: string;
+  notice?: string;
+  screenshotUrl?: string;
+  screenshotFile?: string;
+  screenshotBytes?: number;
+  fullPage?: boolean;
+  tables: ExtractedTable[];
+  textExcerpt: string;
+  links?: Array<{ text: string; href: string }>;
+}
+
+export interface RssFeedItem {
+  title: string;
+  link: string;
+  published: string;
+  publishedIso?: string;
+  author?: string;
+  categories?: string[];
+  summary: string;
+}
+
+export interface RssFeedOutput {
+  feedFormat: 'rss' | 'atom';
+  feedTitle: string;
+  feedDescription?: string;
+  feedLink?: string;
+  url: string;
+  query?: string;
+  sinceHours?: number;
+  totalFeedItems: number;
+  matchedCount: number;
+  itemCount: number;
+  items: RssFeedItem[];
+}
+
 export interface ToolExecutionResult {
   ok: boolean;
   toolId: string;

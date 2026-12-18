@@ -47,13 +47,16 @@ export function buildReActSystemPrompt(
     toolLines.join('\n\n'),
     rssSection,
     'Strict ReAct Response Protocol:',
-    '1. When you need live data, an RSS feed, browser reading, or a physical action, respond ONLY with these lines and STOP immediately (wait for Observation):',
+    '1. When you need live data, RSS/Atom articles, Playwright table extraction/screenshots, or a physical action, respond ONLY with these lines and STOP immediately (wait for Observation):',
     'Thought: <short reasoning>',
     'Action: <exact tool id from Available Tools>',
     'Action Input: <single valid JSON object>',
     '',
-    '2. Do NOT fabricate Observation results. Wait until an Observation message is provided.',
-    '3. Once you have enough information (or if no tool is needed), answer the user directly using:',
+    '2. Tips for Browser & Feed tools:',
+    '   - Use playwright_browse with {"url": "...", "action": "extract_tables"} to parse HTML tables into structured JSON, or {"url": "...", "action": "screenshot", "full_page": false} to save a local PNG screenshot.',
+    '   - Use rss_read with {"preset": "Hacker News", "query": "topic", "limit": 8} or {"url": "...", "query": "..."} to query live RSS 2.0 / Atom feeds before summarizing.',
+    '3. Do NOT fabricate Observation results. Wait until an Observation message is provided.',
+    '4. Once you have enough information (or if no tool is needed), answer the user directly using:',
     'Thought: <short reasoning>',
     'Final Answer: <clear, grounded response>',
   ].join('\n');
@@ -108,36 +111,50 @@ function extractFirstJsonObject(input: string): Record<string, unknown> | null {
   return null;
 }
 
-function normalizeToolId(raw: string, allowedToolIds: string[]): string | null {
+function normalizeToolCall(
+  raw: string,
+  allowedToolIds: string[],
+  args: Record<string, unknown>
+): { toolId: string | null; args: Record<string, unknown> } {
   const clean = raw
     .trim()
     .replace(/^[`"'[\]]+|[`"'[\]]+$/g, '')
     .trim();
-  if (!clean) return null;
-  if (allowedToolIds.length === 0) return clean;
+  if (!clean) return { toolId: null, args };
+  if (allowedToolIds.length === 0) return { toolId: clean, args };
 
   const exact = allowedToolIds.find((id) => id.toLowerCase() === clean.toLowerCase());
-  if (exact) return exact;
+  if (exact) return { toolId: exact, args };
 
-  // Allow common shorthand aliases from smaller local GGUFs
-  const aliases: Record<string, string> = {
-    weather: 'weather_time',
-    get_weather: 'weather_time',
-    time: 'weather_time',
-    search: 'web_search',
-    duckduckgo: 'web_search',
-    url: 'fetch_url',
-    fetch: 'fetch_url',
-    rss: 'rss_read',
-    playwright: 'playwright_browse',
-    browser: 'playwright_browse',
-    browse: 'playwright_browse',
-    ha: 'home_assistant',
-    homeassistant: 'home_assistant',
+  const lower = clean.toLowerCase();
+  const aliases: Record<string, { id: string; defaultAction?: string }> = {
+    weather: { id: 'weather_time' },
+    get_weather: { id: 'weather_time' },
+    time: { id: 'weather_time' },
+    search: { id: 'web_search' },
+    duckduckgo: { id: 'web_search' },
+    url: { id: 'fetch_url' },
+    fetch: { id: 'fetch_url' },
+    rss: { id: 'rss_read' },
+    atom: { id: 'rss_read' },
+    feed: { id: 'rss_read' },
+    playwright: { id: 'playwright_browse' },
+    browser: { id: 'playwright_browse' },
+    browse: { id: 'playwright_browse' },
+    extract_tables: { id: 'playwright_browse', defaultAction: 'extract_tables' },
+    screenshot: { id: 'playwright_browse', defaultAction: 'screenshot' },
+    ha: { id: 'home_assistant' },
+    homeassistant: { id: 'home_assistant' },
   };
-  const mapped = aliases[clean.toLowerCase()];
-  if (mapped && allowedToolIds.includes(mapped)) return mapped;
-  return clean;
+  const mapped = aliases[lower];
+  if (mapped && allowedToolIds.includes(mapped.id)) {
+    const nextArgs =
+      mapped.defaultAction && !args.action
+        ? { ...args, action: mapped.defaultAction }
+        : args;
+    return { toolId: mapped.id, args: nextArgs };
+  }
+  return { toolId: clean, args };
 }
 
 export function stripReActEnvelope(text: string): string {
@@ -170,7 +187,6 @@ export function parseReActOutput(
   const finalMatch = /(?:^|\n)\s*Final Answer\s*:\s*([\s\S]*)$/i.exec(text);
 
   if (actionMatch && (!finalMatch || actionMatch.index < finalMatch.index)) {
-    const toolId = normalizeToolId(actionMatch[1], allowedToolIds);
     const afterAction = text.slice(actionMatch.index + actionMatch[0].length);
     const inputMatch = /(?:^|\n)\s*Action Input\s*:\s*([\s\S]*)/i.exec(afterAction);
 
@@ -190,12 +206,13 @@ export function parseReActOutput(
       }
     }
 
-    if (toolId) {
+    const normalized = normalizeToolCall(actionMatch[1], allowedToolIds, args);
+    if (normalized.toolId) {
       return {
         kind: 'tool_call',
         thought,
-        toolId,
-        args,
+        toolId: normalized.toolId,
+        args: normalized.args,
       };
     }
   }
@@ -211,7 +228,6 @@ export function parseReActOutput(
     const rawToolName = String(
       standaloneJson.action ?? standaloneJson.tool ?? standaloneJson.name
     );
-    const toolId = normalizeToolId(rawToolName, allowedToolIds);
     const rawParams =
       standaloneJson.action_input ??
       standaloneJson.arguments ??
@@ -221,12 +237,16 @@ export function parseReActOutput(
       rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams)
         ? (rawParams as Record<string, unknown>)
         : {};
-    if (toolId && (allowedToolIds.length === 0 || allowedToolIds.includes(toolId))) {
+    const normalized = normalizeToolCall(rawToolName, allowedToolIds, args);
+    if (
+      normalized.toolId &&
+      (allowedToolIds.length === 0 || allowedToolIds.includes(normalized.toolId))
+    ) {
       return {
         kind: 'tool_call',
         thought,
-        toolId,
-        args,
+        toolId: normalized.toolId,
+        args: normalized.args,
       };
     }
   }
