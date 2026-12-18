@@ -7,6 +7,7 @@ import { llamaManager } from './server/llamaManager';
 import { scanOllamaModels } from './server/ollamaScanner';
 import { createOpenAIRouter, isCloudAvailable } from './server/router';
 import { buildTelemetryPayload } from './server/telemetry';
+import { executeOpenTool, getToolsRegistryPayload } from './server/tools';
 import { synthesizeSpeechWithGemini, transcribeAudioWithGemini } from './server/voice';
 
 const dev = process.env.NODE_ENV !== 'production';
@@ -237,6 +238,47 @@ async function bootstrap(): Promise<void> {
           : 500;
       res.status(status).json({
         error: err instanceof Error ? err.message : 'Speech synthesis failed.',
+      });
+    }
+  });
+
+  app.get('/api/tools', (_req: Request, res: Response) => {
+    try {
+      res.json(getToolsRegistryPayload());
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to inspect tools registry.',
+      });
+    }
+  });
+
+  app.post('/api/tools/execute', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        toolId?: unknown;
+        args?: unknown;
+        approved?: unknown;
+      };
+      const toolId = typeof body?.toolId === 'string' ? body.toolId.trim() : '';
+      if (!toolId) {
+        res.status(400).json({ error: 'toolId string is required.' });
+        return;
+      }
+      if (body?.approved !== true) {
+        res.status(403).json({
+          error: 'Explicit confirmation (approved: true) is required before executing any tool.',
+        });
+        return;
+      }
+      const args =
+        body.args && typeof body.args === 'object' && !Array.isArray(body.args)
+          ? (body.args as Record<string, unknown>)
+          : {};
+      const result = await executeOpenTool({ toolId, args, approved: true });
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Tool execution error.',
       });
     }
   });

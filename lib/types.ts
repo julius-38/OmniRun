@@ -26,6 +26,121 @@ export interface OmniRunConfig {
     temperature: number;
   };
   models: OmniRunModelConfig[];
+  tools?: OmniRunToolsConfig;
+}
+
+export type BuiltinToolId =
+  | 'weather_time'
+  | 'web_search'
+  | 'fetch_url'
+  | 'rss_read'
+  | 'playwright_browse'
+  | 'home_assistant';
+
+export type ToolCategory = 'data' | 'browser' | 'physical';
+
+export interface ToolParameterSchema {
+  name: string;
+  type: 'string' | 'number' | 'boolean' | 'object';
+  required?: boolean;
+  description: string;
+}
+
+export interface RssPreset {
+  label: string;
+  url: string;
+}
+
+export interface CustomWebhookTool {
+  id: string;
+  name: string;
+  description: string;
+  category: 'data' | 'physical';
+  method: 'GET' | 'POST' | 'PUT';
+  url: string;
+  headers?: Record<string, string>;
+  body_template?: string;
+  parameters?: ToolParameterSchema[];
+}
+
+export interface OmniRunToolsConfig {
+  enabled_builtins: BuiltinToolId[];
+  playwright: {
+    headless: boolean;
+    timeout_ms: number;
+    executable_path?: string;
+  };
+  rss_presets: RssPreset[];
+  home_assistant: {
+    base_url?: string;
+    token_env: string;
+  };
+  webhooks: CustomWebhookTool[];
+}
+
+export interface OpenToolDescriptor {
+  id: string;
+  name: string;
+  displayName: string;
+  description: string;
+  category: ToolCategory;
+  kind: 'builtin' | 'webhook';
+  enabled: boolean;
+  configured: boolean;
+  statusHint?: string;
+  parameters: ToolParameterSchema[];
+}
+
+export interface PlaywrightStatus {
+  available: boolean;
+  executablePath: string | null;
+  source: 'env' | 'config' | 'system' | 'playwright-cache' | 'none';
+  message: string;
+}
+
+export interface ToolsRegistryPayload {
+  tools: OpenToolDescriptor[];
+  playwright: PlaywrightStatus;
+  homeAssistant: {
+    configured: boolean;
+    baseUrl: string | null;
+    tokenEnv: string;
+    tokenPresent: boolean;
+  };
+  rssPresets: RssPreset[];
+  webhooks: CustomWebhookTool[];
+}
+
+export interface ToolExecutionResult {
+  ok: boolean;
+  toolId: string;
+  displayName: string;
+  category: ToolCategory;
+  summary: string;
+  output: unknown;
+  durationMs: number;
+  error?: string;
+}
+
+export type ToolStepStatus =
+  | 'pending_approval'
+  | 'running'
+  | 'completed'
+  | 'denied'
+  | 'error';
+
+export interface ToolStepRecord {
+  id: string;
+  toolId: string;
+  displayName: string;
+  category: ToolCategory;
+  thought?: string;
+  args: Record<string, unknown>;
+  status: ToolStepStatus;
+  summary?: string;
+  output?: unknown;
+  error?: string;
+  durationMs?: number;
 }
 
 export type LocalModelStatus =

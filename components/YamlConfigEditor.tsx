@@ -28,6 +28,7 @@ function toYamlString(config: OmniRunConfig): string {
       routing: config.routing,
       cloud: config.cloud,
       models: modelsMap,
+      ...(config.tools ? { tools: config.tools } : {}),
     },
     { indent: 2, lineWidth: 100, noRefs: true }
   );
@@ -150,6 +151,11 @@ export function YamlConfigEditor({
             temperature: Number(rawCloud.temperature ?? config.cloud.temperature),
           },
           models: normalizedModels,
+          ...(parsed.tools && typeof parsed.tools === 'object'
+            ? { tools: parsed.tools as OmniRunConfig['tools'] }
+            : config.tools
+              ? { tools: config.tools }
+              : {}),
         });
       }
     } catch (err) {

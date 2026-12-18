@@ -1,13 +1,61 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { dump as yamlDump, load as yamlLoad } from 'js-yaml';
-import type { OmniRunConfig, OmniRunModelConfig, RoutingMode } from '../lib/types';
+import type {
+  BuiltinToolId,
+  CustomWebhookTool,
+  OmniRunConfig,
+  OmniRunModelConfig,
+  OmniRunToolsConfig,
+  RoutingMode,
+  RssPreset,
+  ToolParameterSchema,
+} from '../lib/types';
 
 export const CONFIG_PATH = path.resolve(process.cwd(), 'omnirun.yaml');
 
 const REPO_REGEX = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/;
 const FILE_REGEX = /^[a-zA-Z0-9._-]+\.gguf$/;
 const MODEL_ID_REGEX = /^[a-zA-Z0-9._:-]+$/;
+const TOOL_ID_REGEX = /^[a-zA-Z0-9._:-]+$/;
+const ENV_NAME_REGEX = /^[A-Z0-9_]+$/;
+const VALID_BUILTINS: BuiltinToolId[] = [
+  'weather_time',
+  'web_search',
+  'fetch_url',
+  'rss_read',
+  'playwright_browse',
+  'home_assistant',
+];
+
+export function getDefaultToolsConfig(): OmniRunToolsConfig {
+  return {
+    enabled_builtins: [
+      'weather_time',
+      'web_search',
+      'fetch_url',
+      'rss_read',
+      'playwright_browse',
+      'home_assistant',
+    ],
+    playwright: {
+      headless: true,
+      timeout_ms: 15000,
+    },
+    rss_presets: [
+      { label: 'Hacker News', url: 'https://hnrss.org/frontpage' },
+      { label: 'BBC World', url: 'https://feeds.bbci.co.uk/news/world/rss.xml' },
+      {
+        label: 'llama.cpp Releases',
+        url: 'https://github.com/ggml-org/llama.cpp/releases.atom',
+      },
+    ],
+    home_assistant: {
+      token_env: 'HOME_ASSISTANT_TOKEN',
+    },
+    webhooks: [],
+  };
+}
 
 export function getDefaultConfig(): OmniRunConfig {
   return {
@@ -40,6 +88,7 @@ export function getDefaultConfig(): OmniRunConfig {
         system_prompt: 'You are an expert software engineer and systems architect.',
       },
     ],
+    tools: getDefaultToolsConfig(),
   };
 }
 
@@ -62,6 +111,7 @@ export function serializeConfigToYaml(config: OmniRunConfig): string {
       routing: config.routing,
       cloud: config.cloud,
       models: modelsMap,
+      ...(config.tools ? { tools: config.tools } : {}),
     },
     {
       indent: 2,
@@ -123,6 +173,146 @@ function validateModelEntry(id: string, raw: Record<string, unknown>): OmniRunMo
     n_gpu_layers: nGpuLayers,
     ctx_size: ctxSize,
     ...(systemPrompt ? { system_prompt: systemPrompt } : {}),
+  };
+}
+
+function validateToolsSection(raw: unknown): OmniRunToolsConfig {
+  const defaults = getDefaultToolsConfig();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return defaults;
+  }
+  const obj = raw as Record<string, unknown>;
+
+  let enabled_builtins = defaults.enabled_builtins;
+  if (Array.isArray(obj.enabled_builtins)) {
+    enabled_builtins = obj.enabled_builtins
+      .map((item) => String(item).trim())
+      .filter((item): item is BuiltinToolId =>
+        (VALID_BUILTINS as string[]).includes(item)
+      );
+  }
+
+  const rawPw =
+    obj.playwright && typeof obj.playwright === 'object' && !Array.isArray(obj.playwright)
+      ? (obj.playwright as Record<string, unknown>)
+      : {};
+  const pwTimeout = Number(rawPw.timeout_ms ?? defaults.playwright.timeout_ms);
+  const pwExec =
+    typeof rawPw.executable_path === 'string' && rawPw.executable_path.trim()
+      ? rawPw.executable_path.trim()
+      : undefined;
+
+  const rss_presets: RssPreset[] = Array.isArray(obj.rss_presets)
+    ? obj.rss_presets
+        .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+        .map((r) => ({
+          label: String(r.label ?? '').trim(),
+          url: String(r.url ?? '').trim(),
+        }))
+        .filter((r) => r.label.length > 0 && /^https?:\/\//i.test(r.url))
+    : defaults.rss_presets;
+
+  const rawHa =
+    obj.home_assistant &&
+    typeof obj.home_assistant === 'object' &&
+    !Array.isArray(obj.home_assistant)
+      ? (obj.home_assistant as Record<string, unknown>)
+      : {};
+  const haBaseUrl =
+    typeof rawHa.base_url === 'string' && rawHa.base_url.trim()
+      ? rawHa.base_url.trim().replace(/\/+$/, '')
+      : undefined;
+  if (haBaseUrl && !/^https?:\/\//i.test(haBaseUrl)) {
+    throw new Error('tools.home_assistant.base_url must start with http:// or https://.');
+  }
+  const tokenEnv =
+    typeof rawHa.token_env === 'string' && ENV_NAME_REGEX.test(rawHa.token_env.trim())
+      ? rawHa.token_env.trim()
+      : defaults.home_assistant.token_env;
+
+  const webhooks: CustomWebhookTool[] = [];
+  if (Array.isArray(obj.webhooks)) {
+    for (const item of obj.webhooks) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const w = item as Record<string, unknown>;
+      const id = String(w.id ?? '').trim();
+      const name = String(w.name ?? id).trim();
+      const description = String(w.description ?? '').trim();
+      const url = String(w.url ?? '').trim();
+      if (!id || !TOOL_ID_REGEX.test(id)) {
+        throw new Error(`Invalid webhook tool id "${id}".`);
+      }
+      if (!/^https?:\/\//i.test(url)) {
+        throw new Error(`Webhook "${id}" url must start with http:// or https://.`);
+      }
+      const methodRaw = String(w.method ?? 'POST').toUpperCase();
+      const method: CustomWebhookTool['method'] =
+        methodRaw === 'GET' || methodRaw === 'PUT' ? methodRaw : 'POST';
+      const category: CustomWebhookTool['category'] =
+        w.category === 'data' ? 'data' : 'physical';
+
+      let headers: Record<string, string> | undefined;
+      if (w.headers && typeof w.headers === 'object' && !Array.isArray(w.headers)) {
+        headers = {};
+        for (const [hk, hv] of Object.entries(w.headers as Record<string, unknown>)) {
+          if (typeof hv === 'string') {
+            headers[hk] = hv;
+          }
+        }
+      }
+
+      let parameters: ToolParameterSchema[] | undefined;
+      if (Array.isArray(w.parameters)) {
+        parameters = w.parameters
+          .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+          .map((p): ToolParameterSchema => {
+            const pType = String(p.type ?? 'string');
+            const paramType: ToolParameterSchema['type'] =
+              pType === 'number' || pType === 'boolean' || pType === 'object'
+                ? pType
+                : 'string';
+            return {
+              name: String(p.name ?? '').trim(),
+              type: paramType,
+              ...(typeof p.required === 'boolean' ? { required: p.required } : {}),
+              description: String(p.description ?? '').trim(),
+            };
+          })
+          .filter((p) => p.name.length > 0);
+      }
+
+      webhooks.push({
+        id,
+        name,
+        description: description || `Execute ${method} ${url}`,
+        category,
+        method,
+        url,
+        ...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
+        ...(typeof w.body_template === 'string' && w.body_template.trim()
+          ? { body_template: w.body_template }
+          : {}),
+        ...(parameters && parameters.length > 0 ? { parameters } : {}),
+      });
+    }
+  }
+
+  return {
+    enabled_builtins,
+    playwright: {
+      headless: typeof rawPw.headless === 'boolean' ? rawPw.headless : true,
+      timeout_ms:
+        Number.isFinite(pwTimeout) && pwTimeout >= 2000 && pwTimeout <= 60000
+          ? Math.floor(pwTimeout)
+          : defaults.playwright.timeout_ms,
+      ...(pwExec ? { executable_path: pwExec } : {}),
+    },
+    rss_presets,
+    home_assistant: {
+      ...(haBaseUrl ? { base_url: haBaseUrl } : {}),
+      token_env: tokenEnv,
+    },
+    webhooks,
   };
 }
 
@@ -207,6 +397,8 @@ export function validateAndNormalizeConfig(parsed: unknown): OmniRunConfig {
     throw new Error('"models" must be a map of model IDs or an array of model entries.');
   }
 
+  const tools = validateToolsSection(doc.tools);
+
   return {
     routing: {
       default_mode,
@@ -220,6 +412,7 @@ export function validateAndNormalizeConfig(parsed: unknown): OmniRunConfig {
       temperature,
     },
     models,
+    tools,
   };
 }
 

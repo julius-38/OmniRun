@@ -13,7 +13,7 @@ import {
   saveStoredTheme,
   type WorkspaceLayoutPrefs,
 } from '@/lib/theme';
-import type { TelemetryPayload } from '@/lib/types';
+import type { TelemetryPayload, ToolsRegistryPayload } from '@/lib/types';
 import { ChatTester } from './ChatTester';
 import { HardwareCards } from './HardwareCards';
 import { type ActiveTab, HeaderBar } from './HeaderBar';
@@ -21,11 +21,13 @@ import { HfModelBrowser } from './HfModelBrowser';
 import { ModelManager } from './ModelManager';
 import { ProcessLogs } from './ProcessLogs';
 import { TelemetryLog } from './TelemetryLog';
+import { ToolsPanel } from './ToolsPanel';
 import { YamlConfigEditor } from './YamlConfigEditor';
 
 export function OmniRunDashboard() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
   const [telemetry, setTelemetry] = useState<TelemetryPayload | null>(null);
+  const [toolsRegistry, setToolsRegistry] = useState<ToolsRegistryPayload | null>(null);
   const [telemetryError, setTelemetryError] = useState<string | null>(null);
   const [hfBrowserOpen, setHfBrowserOpen] = useState(false);
 
@@ -129,6 +131,17 @@ export function OmniRunDashboard() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleToggleFocusMode]);
 
+  const fetchToolsRegistry = useCallback(async () => {
+    try {
+      const res = await fetch('/api/tools', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as ToolsRegistryPayload;
+      setToolsRegistry(data);
+    } catch {
+      // ignore transient tools poll failure
+    }
+  }, []);
+
   const fetchTelemetry = useCallback(async () => {
     try {
       const res = await fetch('/api/telemetry', { cache: 'no-store' });
@@ -148,6 +161,7 @@ export function OmniRunDashboard() {
   useEffect(() => {
     const initialTimer = setTimeout(() => {
       void fetchTelemetry();
+      void fetchToolsRegistry();
     }, 0);
     const interval = setInterval(() => {
       void fetchTelemetry();
@@ -156,7 +170,7 @@ export function OmniRunDashboard() {
       clearTimeout(initialTimer);
       clearInterval(interval);
     };
-  }, [fetchTelemetry]);
+  }, [fetchTelemetry, fetchToolsRegistry]);
 
   const handleDownloadModel = async (id: string) => {
     const res = await fetch(`/api/models/${encodeURIComponent(id)}/download`, {
@@ -276,6 +290,7 @@ export function OmniRunDashboard() {
                 threadsOpen={layout.threadsOpen}
                 onThreadsOpenChange={handleThreadsOpenChange}
                 focusCollapseSignal={focusCollapseSignal}
+                toolsRegistry={toolsRegistry}
                 onRequestCompleted={() => void fetchTelemetry()}
               />
             </div>
@@ -320,6 +335,12 @@ export function OmniRunDashboard() {
                   onUnloadModel={handleUnloadModel}
                   onRescanOllama={handleRescanOllama}
                 />
+                <ToolsPanel
+                  registry={toolsRegistry}
+                  onConfigUpdated={async () => {
+                    await Promise.all([fetchTelemetry(), fetchToolsRegistry()]);
+                  }}
+                />
                 <ProcessLogs runtimeMode={runtimeMode} modelIds={allLocalModelIds} />
                 <TelemetryLog entries={telemetry?.recentRequests ?? []} />
               </aside>
@@ -334,7 +355,10 @@ export function OmniRunDashboard() {
           >
             <YamlConfigEditor
               cloudAvailable={cloudAvailable}
-              onConfigSaved={() => void fetchTelemetry()}
+              onConfigSaved={() => {
+                void fetchTelemetry();
+                void fetchToolsRegistry();
+              }}
             />
           </motion.div>
         )}

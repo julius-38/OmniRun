@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import express, { type Request, type Response } from 'express';
+import { buildReActSystemPrompt } from '../lib/reactTools';
 import type { ChatContentPart, ChatMessage, OmniRunMeta } from '../lib/types';
 import { getConfig } from './config';
 import { llamaManager } from './llamaManager';
 import { getDiscoveredOllamaModels } from './ollamaScanner';
 import { recordTelemetry } from './telemetry';
+import { getToolsRegistryPayload } from './tools';
 
 export function isCloudAvailable(): boolean {
   return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
@@ -459,6 +461,7 @@ async function executeLocalCompletion(params: {
   messages: ChatMessage[];
   temperature?: number;
   maxTokens?: number;
+  stop?: string[];
   stream: boolean;
   reason: string;
   estPromptTokens: number;
@@ -471,6 +474,7 @@ async function executeLocalCompletion(params: {
     messages,
     temperature,
     maxTokens,
+    stop,
     stream,
     reason,
     estPromptTokens,
@@ -489,6 +493,7 @@ async function executeLocalCompletion(params: {
   };
   if (typeof temperature === 'number') upstreamBody.temperature = temperature;
   if (typeof maxTokens === 'number') upstreamBody.max_tokens = maxTokens;
+  if (stop && stop.length > 0) upstreamBody.stop = stop;
 
   const upstream = await fetch(`http://127.0.0.1:${proc.port}/v1/chat/completions`, {
     method: 'POST',
@@ -1043,6 +1048,7 @@ export function createOpenAIRouter(): express.Router {
       stream?: unknown;
       temperature?: unknown;
       max_tokens?: unknown;
+      omnirun_tools?: unknown;
     };
 
     if (!Array.isArray(body?.messages) || body.messages.length === 0) {
@@ -1055,7 +1061,7 @@ export function createOpenAIRouter(): express.Router {
       return;
     }
 
-    const messages: ChatMessage[] = [];
+    const rawMessages: ChatMessage[] = [];
     for (const msg of body.messages) {
       if (
         !msg ||
@@ -1081,7 +1087,23 @@ export function createOpenAIRouter(): express.Router {
         });
         return;
       }
-      messages.push({ role: msg.role, content: validContent });
+      rawMessages.push({ role: msg.role, content: validContent });
+    }
+
+    let messages: ChatMessage[] = rawMessages;
+    let reactStopSequences: string[] | undefined;
+
+    if (Array.isArray(body.omnirun_tools) && body.omnirun_tools.length > 0) {
+      const requestedIds = body.omnirun_tools.map((t) => String(t).trim()).filter(Boolean);
+      const registry = getToolsRegistryPayload();
+      const activeDescriptors = registry.tools.filter(
+        (t) => t.enabled && requestedIds.includes(t.id)
+      );
+      if (activeDescriptors.length > 0) {
+        const reactPrompt = buildReActSystemPrompt(activeDescriptors, registry.rssPresets);
+        messages = [{ role: 'system', content: reactPrompt }, ...rawMessages];
+        reactStopSequences = ['Observation:', '\nObservation:'];
+      }
     }
 
     const requestedModel =
@@ -1154,6 +1176,7 @@ export function createOpenAIRouter(): express.Router {
           messages,
           temperature,
           maxTokens,
+          stop: reactStopSequences,
           stream,
           reason,
           estPromptTokens,
@@ -1193,6 +1216,7 @@ export function createOpenAIRouter(): express.Router {
             messages,
             temperature,
             maxTokens,
+            stop: reactStopSequences,
             stream,
             reason,
             estPromptTokens,
@@ -1289,6 +1313,7 @@ export function createOpenAIRouter(): express.Router {
           messages,
           temperature,
           maxTokens,
+          stop: reactStopSequences,
           stream,
           reason:
             config.routing.default_mode === 'local'

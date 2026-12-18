@@ -3,7 +3,10 @@
 import {
   ArrowUp,
   AudioLines,
+  Ban,
   Check,
+  ChevronDown,
+  ChevronUp,
   Code2,
   Copy,
   Cpu,
@@ -16,16 +19,21 @@ import {
   MicOff,
   PanelLeftClose,
   Paperclip,
+  Play,
   Plus,
+  ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
   Volume2,
+  Wrench,
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
+import { formatToolObservationForModel, parseReActOutput } from '@/lib/reactTools';
 import type {
   AvatarBotState,
   AvatarRoamMode,
@@ -36,6 +44,9 @@ import type {
   OllamaModelInfo,
   OmniRunMeta,
   RuntimeMode,
+  ToolExecutionResult,
+  ToolsRegistryPayload,
+  ToolStepRecord,
   VoicePreferences,
   VoiceSttEngine,
   VoiceTtsEngine,
@@ -46,7 +57,6 @@ import {
   type BrowserSpeechRecognition,
   DEFAULT_VOICE_PREFERENCES,
   getSpeechRecognitionConstructor,
-  isBrowserSpeechRecognitionSupported,
   isBrowserSpeechSynthesisSupported,
   loadVoicePreferences,
   prepareBubbleSnippet,
@@ -67,6 +77,7 @@ interface ChatTesterProps {
   threadsOpen: boolean;
   onThreadsOpenChange: (open: boolean) => void;
   focusCollapseSignal: number;
+  toolsRegistry: ToolsRegistryPayload | null;
   onRequestCompleted: () => void;
 }
 
@@ -75,9 +86,13 @@ interface TranscriptMessage {
   role: 'user' | 'assistant';
   content: string;
   attachments?: ChatAttachment[];
+  toolSteps?: ToolStepRecord[];
   meta?: OmniRunMeta;
   error?: string;
 }
+
+const TOOLS_STORAGE_KEY = 'omnirun.tools.selected.v1';
+const MAX_REACT_STEPS = 5;
 
 interface SavedThread {
   id: string;
@@ -325,6 +340,14 @@ function CodeBlock({
 
 const STARTER_PROMPTS = [
   {
+    label: 'Live Weather & Time (Tool)',
+    prompt: 'Check the current weather and local time in Tokyo right now.',
+  },
+  {
+    label: 'RSS & Web News (Tool)',
+    prompt: 'Read the top 5 headlines from the Hacker News RSS feed and summarize the AI stories.',
+  },
+  {
     label: 'Fast Local / Flash Query',
     prompt: 'Explain KV caching in transformer inference in 3 concise bullet points.',
   },
@@ -345,6 +368,7 @@ export function ChatTester({
   threadsOpen,
   onThreadsOpenChange,
   focusCollapseSignal,
+  toolsRegistry,
   onRequestCompleted,
 }: ChatTesterProps) {
   const [selectedModel, setSelectedModel] = useState<string>('auto');
@@ -361,6 +385,17 @@ export function ChatTester({
   const [systemPrompt, setSystemPrompt] = useState('');
   const [showApiSnippet, setShowApiSnippet] = useState(false);
   const [copiedCurl, setCopiedCurl] = useState(false);
+
+  // Open Tools (ReAct + Per-Call Confirmation) State
+  const [showToolsDrawer, setShowToolsDrawer] = useState(false);
+  const [selectedToolIds, setSelectedToolIds] = useState<string[]>([
+    'weather_time',
+    'web_search',
+    'fetch_url',
+    'rss_read',
+    'playwright_browse',
+  ]);
+  const [expandedObservations, setExpandedObservations] = useState<Record<string, boolean>>({});
 
   // Voice Mode & Walking Anime Avatar Bot State
   const [voicePrefs, setVoicePrefs] = useState<VoicePreferences>(DEFAULT_VOICE_PREFERENCES);
@@ -384,6 +419,7 @@ export function ChatTester({
       setShowVoiceSettings(false);
       setShowSystemControls(false);
       setShowApiSnippet(false);
+      setShowToolsDrawer(false);
     });
     return () => {
       active = false;
@@ -392,6 +428,19 @@ export function ChatTester({
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const reactSessionsRef = useRef<
+    Record<
+      string,
+      {
+        model: string;
+        activeTools: string[];
+        history: Array<{
+          role: 'system' | 'user' | 'assistant';
+          content: string | ChatContentPart[];
+        }>;
+      }
+    >
+  >({});
   const fileInputRef = useRef<HTMLInputElement>(null);
   const photoInputRef = useRef<HTMLInputElement>(null);
   const nextIdRef = useRef(0);
@@ -452,6 +501,18 @@ export function ChatTester({
       const loadedVoice = loadVoicePreferences();
       setVoicePrefs(loadedVoice);
       voicePrefsRef.current = loadedVoice;
+
+      try {
+        const rawTools = window.localStorage.getItem(TOOLS_STORAGE_KEY);
+        if (rawTools) {
+          const parsedTools = JSON.parse(rawTools) as unknown;
+          if (Array.isArray(parsedTools)) {
+            setSelectedToolIds(parsedTools.map(String));
+          }
+        }
+      } catch {
+        // ignore invalid tools selection
+      }
     });
     return () => {
       active = false;
@@ -590,6 +651,14 @@ export function ChatTester({
           `Attachments: ${m.attachments.map((a) => `${a.name} (${a.mimeType})`).join(', ')}`,
           ''
         );
+      }
+      if (m.toolSteps?.length) {
+        for (const step of m.toolSteps) {
+          lines.push(
+            `> Tool **${step.displayName}** (\`${step.toolId}\`) [${step.status}]: \`${JSON.stringify(step.args)}\`${step.summary ? ` — ${step.summary}` : ''}`
+          );
+        }
+        lines.push('');
       }
       lines.push(m.error ? `Error: ${m.error}` : m.content, '');
       if (m.meta) {
@@ -1071,6 +1140,353 @@ export function ChatTester({
         }
       };
 
+      const enabledRegistryIds = (toolsRegistry?.tools ?? [])
+        .filter((t) => t.enabled)
+        .map((t) => t.id);
+
+      const effectiveActiveTools =
+        toolsRegistry !== null
+          ? selectedToolIds.filter((id) => enabledRegistryIds.includes(id))
+          : selectedToolIds;
+
+      const toggleToolSelection = (toolId: string) => {
+        setSelectedToolIds((prev) => {
+          const next = prev.includes(toolId)
+            ? prev.filter((id) => id !== toolId)
+            : [...prev, toolId];
+          try {
+            window.localStorage.setItem(TOOLS_STORAGE_KEY, JSON.stringify(next));
+          } catch {
+            // ignore storage errors
+          }
+          return next;
+        });
+      };
+
+      const runAssistantTurn = async (params: {
+        assistantId: string;
+        model: string;
+        activeTools: string[];
+        history: Array<{
+          role: 'system' | 'user' | 'assistant';
+          content: string | ChatContentPart[];
+        }>;
+        stepDepth: number;
+      }) => {
+        const { assistantId, model, activeTools, history, stepDepth } = params;
+        setStreaming(true);
+
+        const controller = new AbortController();
+        abortRef.current = controller;
+        let accumulatedReply = '';
+        let finalMeta: OmniRunMeta | undefined;
+
+        try {
+          const response = await fetch('/v1/chat/completions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              model,
+              messages: history,
+              stream: true,
+              ...(activeTools.length > 0 && stepDepth < MAX_REACT_STEPS
+                ? { omnirun_tools: activeTools }
+                : {}),
+            }),
+            signal: controller.signal,
+          });
+
+          if (!response.ok) {
+            let errorMessage = `Request failed (${response.status})`;
+            try {
+              const errJson = (await response.json()) as { error?: { message?: string } };
+              if (errJson.error?.message) errorMessage = errJson.error.message;
+            } catch {
+              // ignore parse error
+            }
+            setMessages((prev) =>
+              prev.map((m) => (m.id === assistantId ? { ...m, error: errorMessage } : m))
+            );
+            setBubbleText(errorMessage);
+            return;
+          }
+
+          const contentType = response.headers.get('content-type') || '';
+          if (!contentType.includes('text/event-stream') || !response.body) {
+            const json = (await response.json()) as {
+              choices?: Array<{ message?: { content?: string } }>;
+              omnirun_meta?: OmniRunMeta;
+            };
+            accumulatedReply = json.choices?.[0]?.message?.content || '';
+            finalMeta = json.omnirun_meta;
+          } else {
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+
+              const lines = buffer.split('\n');
+              buffer = lines.pop() ?? '';
+
+              for (const rawLine of lines) {
+                const line = rawLine.trim();
+                if (!line.startsWith('data:')) continue;
+                const payload = line.slice(5).trim();
+                if (payload === '[DONE]') continue;
+
+                try {
+                  const parsed = JSON.parse(payload) as {
+                    choices?: Array<{ delta?: { content?: string } }>;
+                    omnirun_meta?: OmniRunMeta;
+                    error?: { message?: string };
+                  };
+                  if (parsed.error?.message) {
+                    const errMsg = parsed.error.message;
+                    setMessages((prev) =>
+                      prev.map((m) => (m.id === assistantId ? { ...m, error: errMsg } : m))
+                    );
+                    setBubbleText(errMsg);
+                    return;
+                  }
+                  const delta = parsed.choices?.[0]?.delta?.content;
+                  if (typeof delta === 'string' && delta.length > 0) {
+                    accumulatedReply += delta;
+                    const streamedSnapshot = accumulatedReply;
+                    setMessages((prev) =>
+                      prev.map((m) =>
+                        m.id === assistantId ? { ...m, content: streamedSnapshot } : m
+                      )
+                    );
+                  }
+                  if (parsed.omnirun_meta) {
+                    finalMeta = parsed.omnirun_meta;
+                  }
+                } catch {
+                  // ignore partial SSE chunk
+                }
+              }
+            }
+          }
+
+          if (finalMeta) {
+            setLastActiveEngine(finalMeta.engine);
+            setLastActiveModelName(finalMeta.model);
+          }
+
+          const completedReply = accumulatedReply;
+
+          if (activeTools.length > 0 && stepDepth < MAX_REACT_STEPS) {
+            const parsedTurn = parseReActOutput(completedReply, activeTools);
+            if (parsedTurn.kind === 'tool_call') {
+              const descriptor = toolsRegistry?.tools.find((t) => t.id === parsedTurn.toolId);
+              nextIdRef.current += 1;
+              const stepId = `tool-${nextIdRef.current}-${stepDepth}`;
+              const pendingStep: ToolStepRecord = {
+                id: stepId,
+                toolId: parsedTurn.toolId,
+                displayName: descriptor?.displayName ?? parsedTurn.toolId,
+                category: descriptor?.category ?? 'data',
+                thought: parsedTurn.thought || undefined,
+                args: parsedTurn.args,
+                status: 'pending_approval',
+              };
+
+              reactSessionsRef.current[assistantId] = {
+                model,
+                activeTools,
+                history: [
+                  ...history,
+                  { role: 'assistant', content: completedReply },
+                ],
+              };
+
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantId
+                    ? {
+                        ...m,
+                        content: '',
+                        toolSteps: [...(m.toolSteps ?? []), pendingStep],
+                        meta: finalMeta,
+                      }
+                    : m
+                )
+              );
+
+              if (voicePrefsRef.current.voiceModeEnabled) {
+                setBubbleText(`Confirm ${pendingStep.displayName}?`);
+              }
+              return;
+            }
+
+            const cleanFinal = parsedTurn.text || completedReply;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantId
+                  ? { ...m, content: cleanFinal, meta: finalMeta }
+                  : m
+              )
+            );
+            if (cleanFinal.trim()) {
+              void speakReply(cleanFinal);
+            }
+            return;
+          }
+
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId
+                ? { ...m, content: completedReply, meta: finalMeta }
+                : m
+            )
+          );
+          if (completedReply.trim()) {
+            void speakReply(completedReply);
+          }
+        } catch (err) {
+          if ((err as Error).name !== 'AbortError') {
+            const message = err instanceof Error ? err.message : 'Streaming request failed.';
+            setMessages((prev) =>
+              prev.map((m) => (m.id === assistantId ? { ...m, error: message } : m))
+            );
+            setBubbleText(message);
+          }
+        } finally {
+          setStreaming(false);
+          abortRef.current = null;
+          onRequestCompleted();
+        }
+      };
+
+      const handleApproveToolStep = async (messageId: string, step: ToolStepRecord) => {
+        if (streaming) return;
+        const session = reactSessionsRef.current[messageId];
+        if (!session) return;
+
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === messageId
+              ? {
+                  ...m,
+                  toolSteps: m.toolSteps?.map((s) =>
+                    s.id === step.id ? { ...s, status: 'running' } : s
+                  ),
+                }
+              : m
+          )
+        );
+
+        try {
+          const res = await fetch('/api/tools/execute', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              toolId: step.toolId,
+              args: step.args,
+              approved: true,
+            }),
+          });
+          const result = (await res.json()) as ToolExecutionResult;
+
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === messageId
+                ? {
+                    ...m,
+                    toolSteps: m.toolSteps?.map((s) =>
+                      s.id === step.id
+                        ? {
+                            ...s,
+                            status: result.ok ? 'completed' : 'error',
+                            summary: result.summary,
+                            output: result.output,
+                            error: result.error,
+                            durationMs: result.durationMs,
+                          }
+                        : s
+                    ),
+                  }
+                : m
+            )
+          );
+
+          const observationText = formatToolObservationForModel({
+            toolId: step.toolId,
+            ok: result.ok,
+            summary: result.summary,
+            output: result.output,
+            error: result.error,
+          });
+
+          const nextHistory = [
+            ...session.history,
+            { role: 'user' as const, content: observationText },
+          ];
+          const currentStepsCount =
+            messages.find((m) => m.id === messageId)?.toolSteps?.length ?? 1;
+
+          await runAssistantTurn({
+            assistantId: messageId,
+            model: session.model,
+            activeTools: session.activeTools,
+            history: nextHistory,
+            stepDepth: currentStepsCount,
+          });
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : 'Tool execution error.';
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === messageId
+                ? {
+                    ...m,
+                    toolSteps: m.toolSteps?.map((s) =>
+                      s.id === step.id ? { ...s, status: 'error', error: errMsg } : s
+                    ),
+                  }
+                : m
+            )
+          );
+        }
+      };
+
+      const handleDenyToolStep = async (messageId: string, step: ToolStepRecord) => {
+        if (streaming) return;
+        const session = reactSessionsRef.current[messageId];
+
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === messageId
+              ? {
+                  ...m,
+                  toolSteps: m.toolSteps?.map((s) =>
+                    s.id === step.id
+                      ? { ...s, status: 'denied', summary: 'Denied by user' }
+                      : s
+                  ),
+                }
+              : m
+          )
+        );
+
+        if (!session) return;
+        const observationText = formatToolObservationForModel({
+          toolId: step.toolId,
+          ok: false,
+          denied: true,
+        });
+        await runAssistantTurn({
+          assistantId: messageId,
+          model: session.model,
+          activeTools: session.activeTools,
+          history: [...session.history, { role: 'user', content: observationText }],
+          stepDepth: MAX_REACT_STEPS,
+        });
+      };
+
       const sendPrompt = async (promptText?: string) => {
         const text = (promptText ?? input).trim();
         const currentAttachments = promptText ? [] : attachments;
@@ -1101,7 +1517,10 @@ export function ChatTester({
           content: '',
         };
 
-        const apiMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string | ChatContentPart[] }> = [];
+        const apiMessages: Array<{
+          role: 'system' | 'user' | 'assistant';
+          content: string | ChatContentPart[];
+        }> = [];
         if (systemPrompt.trim()) {
           apiMessages.push({ role: 'system', content: systemPrompt.trim() });
         }
@@ -1118,138 +1537,14 @@ export function ChatTester({
           setAttachments([]);
           setAttachError(null);
         }
-        setStreaming(true);
 
-        const controller = new AbortController();
-        abortRef.current = controller;
-        let accumulatedReply = '';
-        let finalMeta: OmniRunMeta | undefined;
-
-        try {
-          const response = await fetch('/v1/chat/completions', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              model: effectiveModel,
-              messages: apiMessages,
-              stream: true,
-            }),
-            signal: controller.signal,
-          });
-
-          if (!response.ok) {
-            let errorMessage = `Request failed (${response.status})`;
-            try {
-              const errJson = (await response.json()) as { error?: { message?: string } };
-              if (errJson.error?.message) errorMessage = errJson.error.message;
-            } catch {
-              // ignore parse error
-            }
-            setMessages((prev) =>
-              prev.map((m) => (m.id === assistantId ? { ...m, error: errorMessage } : m))
-            );
-            setBubbleText(errorMessage);
-            return;
-          }
-
-          const contentType = response.headers.get('content-type') || '';
-          if (!contentType.includes('text/event-stream') || !response.body) {
-            const json = (await response.json()) as {
-              choices?: Array<{ message?: { content?: string } }>;
-              omnirun_meta?: OmniRunMeta;
-            };
-            const content = json.choices?.[0]?.message?.content || '';
-            accumulatedReply = content;
-            finalMeta = json.omnirun_meta;
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId ? { ...m, content, meta: json.omnirun_meta } : m
-              )
-            );
-            if (finalMeta) {
-              setLastActiveEngine(finalMeta.engine);
-              setLastActiveModelName(finalMeta.model);
-            }
-            if (content) {
-              void speakReply(content);
-            }
-            return;
-          }
-
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = '';
-
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-
-            const lines = buffer.split('\n');
-            buffer = lines.pop() ?? '';
-
-            for (const rawLine of lines) {
-              const line = rawLine.trim();
-              if (!line.startsWith('data:')) continue;
-              const payload = line.slice(5).trim();
-              if (payload === '[DONE]') continue;
-
-              try {
-                const parsed = JSON.parse(payload) as {
-                  choices?: Array<{ delta?: { content?: string } }>;
-                  omnirun_meta?: OmniRunMeta;
-                  error?: { message?: string };
-                };
-                if (parsed.error?.message) {
-                  const errMsg = parsed.error.message;
-                  setMessages((prev) =>
-                    prev.map((m) => (m.id === assistantId ? { ...m, error: errMsg } : m))
-                  );
-                  setBubbleText(errMsg);
-                  continue;
-                }
-                const delta = parsed.choices?.[0]?.delta?.content;
-                if (typeof delta === 'string' && delta.length > 0) {
-                  accumulatedReply += delta;
-                  setMessages((prev) =>
-                    prev.map((m) =>
-                      m.id === assistantId ? { ...m, content: m.content + delta } : m
-                    )
-                  );
-                }
-                if (parsed.omnirun_meta) {
-                  finalMeta = parsed.omnirun_meta;
-                }
-              } catch {
-                // ignore partial SSE chunk
-              }
-            }
-          }
-
-          if (finalMeta) {
-            setMessages((prev) =>
-              prev.map((m) => (m.id === assistantId ? { ...m, meta: finalMeta } : m))
-            );
-            setLastActiveEngine(finalMeta.engine);
-            setLastActiveModelName(finalMeta.model);
-          }
-
-          if (accumulatedReply.trim()) {
-            void speakReply(accumulatedReply);
-          }
-        } catch (err) {
-          if ((err as Error).name !== 'AbortError') {
-            const message = err instanceof Error ? err.message : 'Streaming request failed.';
-            setMessages((prev) =>
-              prev.map((m) => (m.id === assistantId ? { ...m, error: message } : m))
-            );
-            setBubbleText(message);
-          }
-        } finally {
-          setStreaming(false);
-          abortRef.current = null;
-          onRequestCompleted();
-        }
+        await runAssistantTurn({
+          assistantId,
+          model: effectiveModel,
+          activeTools: effectiveActiveTools,
+          history: apiMessages,
+          stepDepth: 0,
+        });
       };
 
       useEffect(() => {
@@ -1356,6 +1651,24 @@ export function ChatTester({
           >
             <Code2 className="h-3 w-3" />
             /v1 API
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowToolsDrawer((v) => !v)}
+            aria-pressed={showToolsDrawer}
+            title="Enable or configure Open Tools (Weather, Search, RSS, Playwright, Home Assistant)"
+            className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              showToolsDrawer || effectiveActiveTools.length > 0
+                ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Wrench className="h-3.5 w-3.5" />
+            Tools
+            <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+              ({effectiveActiveTools.length})
+            </span>
           </button>
         </div>
 
@@ -1577,6 +1890,66 @@ export function ChatTester({
         </div>
       )}
 
+      {/* Collapsible Open Tools Drawer */}
+      {showToolsDrawer && (
+        <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-5 py-3.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[var(--border-subtle)]">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold text-[var(--text-primary)]">
+                Open Tools (Local ReAct Engine)
+              </span>
+              <span className="inline-flex items-center gap-1 font-mono text-[11px] text-[var(--text-muted)]">
+                <ShieldCheck className="h-3 w-3" style={{ color: 'var(--status-local-text)' }} />
+                Confirmation required before every run
+              </span>
+            </div>
+            <span className="font-mono text-[11px] text-[var(--text-muted)]">
+              {toolsRegistry?.playwright.available ? 'Playwright Chromium Ready' : 'Playwright HTTP Fallback'}
+            </span>
+          </div>
+
+          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {(toolsRegistry?.tools ?? []).map((tool) => {
+              const checked = effectiveActiveTools.includes(tool.id);
+              const disabled = !tool.enabled;
+              return (
+                <label
+                  key={tool.id}
+                  className={`flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 transition-colors ${
+                    disabled
+                      ? 'cursor-not-allowed border-[var(--border-subtle)] bg-[var(--bg-surface)] opacity-45'
+                      : checked
+                        ? 'border-[var(--accent-border)] bg-[var(--accent-soft)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    disabled={disabled}
+                    checked={checked}
+                    onChange={() => toggleToolSelection(tool.id)}
+                    className="mt-0.5 h-3.5 w-3.5 rounded border-[var(--border-strong)] bg-[var(--bg-elevated)] accent-[var(--accent)]"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="font-medium text-[var(--text-primary)] truncate">
+                        {tool.displayName}
+                      </span>
+                      <span className="font-mono text-[10px] text-[var(--text-muted)] shrink-0">
+                        {tool.category === 'physical' ? 'physical' : tool.category}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--text-muted)]">
+                      {tool.statusHint ?? tool.id}
+                    </div>
+                  </div>
+                </label>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Collapsible System Prompt */}
       {showSystemControls && (
         <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-5 py-3">
@@ -1757,7 +2130,161 @@ export function ChatTester({
                     <div className="whitespace-pre-wrap">{msg.content}</div>
                   </div>
                 ) : (
-                  <div className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-5 py-4">
+                  <div className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-5 py-4 space-y-3">
+                    {msg.toolSteps && msg.toolSteps.length > 0 && (
+                      <div className="space-y-2.5">
+                        {msg.toolSteps.map((step) => {
+                          const isPending = step.status === 'pending_approval';
+                          const isRunning = step.status === 'running';
+                          const isCompleted = step.status === 'completed';
+                          const isDenied = step.status === 'denied';
+                          const obsOpen = Boolean(expandedObservations[step.id]);
+
+                          return (
+                            <div
+                              key={step.id}
+                              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3.5 text-xs"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                  {isPending ? (
+                                    <ShieldAlert
+                                      className="h-3.5 w-3.5 shrink-0"
+                                      style={{ color: 'var(--status-warn-text)' }}
+                                    />
+                                  ) : isRunning ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)] shrink-0" />
+                                  ) : isCompleted ? (
+                                    <Check
+                                      className="h-3.5 w-3.5 shrink-0"
+                                      style={{ color: 'var(--status-local-text)' }}
+                                    />
+                                  ) : (
+                                    <Ban
+                                      className="h-3.5 w-3.5 shrink-0"
+                                      style={{ color: 'var(--status-err-text)' }}
+                                    />
+                                  )}
+
+                                  <span className="font-semibold text-[var(--text-primary)]">
+                                    {step.displayName}
+                                  </span>
+                                  <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                                    {step.toolId}
+                                  </span>
+                                  <span
+                                    className="rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium"
+                                    style={
+                                      step.category === 'physical'
+                                        ? {
+                                            backgroundColor: 'var(--status-warn-bg)',
+                                            borderColor: 'var(--status-warn-border)',
+                                            color: 'var(--status-warn-text)',
+                                          }
+                                        : {
+                                            backgroundColor: 'var(--status-cloud-bg)',
+                                            borderColor: 'var(--status-cloud-border)',
+                                            color: 'var(--status-cloud-text)',
+                                          }
+                                    }
+                                  >
+                                    {step.category === 'physical' ? 'Physical Task' : 'Live Tool'}
+                                  </span>
+                                </div>
+
+                                <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                                  {isPending
+                                    ? 'Confirmation required'
+                                    : isRunning
+                                      ? 'Executing...'
+                                      : isDenied
+                                        ? 'Denied'
+                                        : step.durationMs
+                                          ? `${step.durationMs} ms`
+                                          : step.status}
+                                </span>
+                              </div>
+
+                              {step.thought && (
+                                <p className="mt-1.5 text-[11px] text-[var(--text-secondary)]">
+                                  {step.thought}
+                                </p>
+                              )}
+
+                              <pre className="mt-2 overflow-x-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-code)] px-2.5 py-2 font-mono text-[11px] text-[var(--text-primary)]">
+                                {JSON.stringify(step.args, null, 2)}
+                              </pre>
+
+                              {isPending && (
+                                <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={streaming}
+                                    onClick={() => void handleDenyToolStep(msg.id, step)}
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
+                                  >
+                                    <Ban className="h-3.5 w-3.5" />
+                                    Deny
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={streaming}
+                                    onClick={() => void handleApproveToolStep(msg.id, step)}
+                                    className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] transition-colors"
+                                  >
+                                    <Play className="h-3.5 w-3.5" />
+                                    Approve &amp; Run
+                                  </button>
+                                </div>
+                              )}
+
+                              {(step.summary || step.error) && !isPending && (
+                                <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2 text-[11px]">
+                                  <span
+                                    className="truncate"
+                                    style={{
+                                      color: step.error
+                                        ? 'var(--status-err-text)'
+                                        : 'var(--text-secondary)',
+                                    }}
+                                  >
+                                    {step.error || step.summary}
+                                  </span>
+                                  {step.output !== undefined && step.output !== null && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedObservations((prev) => ({
+                                          ...prev,
+                                          [step.id]: !obsOpen,
+                                        }))
+                                      }
+                                      className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0"
+                                    >
+                                      {obsOpen ? 'Hide output' : 'View output'}
+                                      {obsOpen ? (
+                                        <ChevronUp className="h-3 w-3" />
+                                      ) : (
+                                        <ChevronDown className="h-3 w-3" />
+                                      )}
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+
+                              {obsOpen && step.output !== undefined && step.output !== null && (
+                                <pre className="mt-2 max-h-48 overflow-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                                  {typeof step.output === 'string'
+                                    ? step.output
+                                    : JSON.stringify(step.output, null, 2)}
+                                </pre>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
                     {msg.error ? (
                       <div className="text-xs font-medium" style={{ color: 'var(--status-err-text)' }}>
                         {msg.error}
@@ -1803,7 +2330,7 @@ export function ChatTester({
                           {msg.content}
                         </Markdown>
                       </div>
-                    ) : (
+                    ) : msg.toolSteps?.some((s) => s.status === 'pending_approval') ? null : (
                       <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         Generating response...
