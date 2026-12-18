@@ -13,10 +13,12 @@ import type {
   OllamaModelInfo,
   OmniRunModelConfig,
   ProcessLogEntry,
+  QuantizationStatus,
+  QuantizeFormat,
   RuntimeMode,
   StorageBreakdown,
 } from '../lib/types';
-import { getConfig } from './config';
+import { getConfig, saveConfigObject } from './config';
 import { getDiscoveredOllamaModels } from './ollamaScanner';
 
 const OMNIRUN_MODELS_DIR = path.resolve(os.homedir(), '.omnirun', 'models');
@@ -91,9 +93,48 @@ export function detectLlamaServerBinary(): {
   return { runtimeMode: 'cloud-sandbox', llamaServerPath: null };
 }
 
+export function detectLlamaQuantizeBinary(llamaServerPath: string | null): string | null {
+  const explicit = process.env.LLAMA_QUANTIZE_BIN?.trim();
+  if (explicit) {
+    const resolved = path.resolve(explicit);
+    if (isExecutableFile(resolved)) {
+      return resolved;
+    }
+  }
+
+  const binNames =
+    process.platform === 'win32'
+      ? ['llama-quantize.exe', 'llama-quantize']
+      : ['llama-quantize'];
+
+  if (llamaServerPath) {
+    const siblingDir = path.dirname(llamaServerPath);
+    for (const binName of binNames) {
+      const candidate = path.join(siblingDir, binName);
+      if (isExecutableFile(candidate)) {
+        return candidate;
+      }
+    }
+  }
+
+  const envPath = process.env.PATH || '';
+  const pathDirs = envPath.split(path.delimiter).filter(Boolean);
+  for (const dir of pathDirs) {
+    for (const binName of binNames) {
+      const candidate = path.join(dir, binName);
+      if (isExecutableFile(candidate)) {
+        return candidate;
+      }
+    }
+  }
+
+  return null;
+}
+
 class LlamaManager {
   public runtimeMode: RuntimeMode = 'cloud-sandbox';
   public llamaServerPath: string | null = null;
+  public llamaQuantizePath: string | null = null;
   private activeProcesses = new Map<string, ActiveLlamaProcess>();
   private downloadStates = new Map<string, DownloadState>();
   private modelErrors = new Map<string, string>();
@@ -101,18 +142,269 @@ class LlamaManager {
   private downloadAbortControllers = new Map<string, AbortController>();
   private loadPromises = new Map<string, Promise<ActiveProcessInfo>>();
   private processLogs: ProcessLogEntry[] = [];
+  private quantizePromise: Promise<void> | null = null;
+  private quantizationStatus: QuantizationStatus = {
+    status: 'idle',
+    sourceFile: null,
+    outputFile: null,
+    targetFormat: null,
+    progressPct: 0,
+    message: null,
+    error: null,
+    startedAt: null,
+    finishedAt: null,
+  };
 
   constructor() {
     const detected = detectLlamaServerBinary();
     this.runtimeMode = detected.runtimeMode;
     this.llamaServerPath = detected.llamaServerPath;
+    this.llamaQuantizePath = detectLlamaQuantizeBinary(detected.llamaServerPath);
   }
 
-  public refreshDetection(): { runtimeMode: RuntimeMode; llamaServerPath: string | null } {
+  public refreshDetection(): {
+    runtimeMode: RuntimeMode;
+    llamaServerPath: string | null;
+    llamaQuantizePath: string | null;
+  } {
     const detected = detectLlamaServerBinary();
     this.runtimeMode = detected.runtimeMode;
     this.llamaServerPath = detected.llamaServerPath;
-    return detected;
+    this.llamaQuantizePath = detectLlamaQuantizeBinary(detected.llamaServerPath);
+    return {
+      ...detected,
+      llamaQuantizePath: this.llamaQuantizePath,
+    };
+  }
+
+  public getQuantizationStatus(): QuantizationStatus {
+    return { ...this.quantizationStatus };
+  }
+
+  private deriveQuantizedFilename(sourceFilename: string, targetFormat: QuantizeFormat): string {
+    const base = sourceFilename.replace(/\.gguf$/i, '');
+    const stripped = base.replace(
+      /-(?:IQ\d+_[A-Z0-9_]+|Q\d+_[A-Z0-9_]+|Q\d+_\d+|F16|BF16|F32)$/i,
+      ''
+    );
+    const candidate = `${stripped || base}-${targetFormat}.gguf`;
+    if (candidate.toLowerCase() === sourceFilename.toLowerCase()) {
+      return `${base}-re-${targetFormat}.gguf`;
+    }
+    return candidate;
+  }
+
+  public async quantizeModel(params: {
+    filename?: string;
+    modelId?: string;
+    targetFormat: QuantizeFormat;
+    registerInConfig?: boolean;
+  }): Promise<{
+    outputFile: string;
+    outputPath: string;
+    sizeBytes: number;
+    registeredModelId: string | null;
+    status: QuantizationStatus;
+  }> {
+    if (params.targetFormat !== 'Q4_K_M' && params.targetFormat !== 'Q8_0') {
+      throw new Error('Unsupported quantization format. Choose Q4_K_M or Q8_0.');
+    }
+    if (this.quantizePromise) {
+      throw new Error('A model quantization job is already running.');
+    }
+
+    const config = getConfig();
+    let sourceFilename = '';
+    let sourceModelCfg: OmniRunModelConfig | undefined;
+
+    if (params.modelId) {
+      sourceModelCfg = config.models.find((m) => m.id === params.modelId);
+      if (!sourceModelCfg) {
+        throw new Error(`Model "${params.modelId}" not found in omnirun.yaml.`);
+      }
+      sourceFilename = sourceModelCfg.file;
+    } else if (params.filename) {
+      sourceFilename = path.basename(params.filename.trim());
+      sourceModelCfg = config.models.find((m) => m.file === sourceFilename);
+    }
+
+    if (!sourceFilename || !/^[a-zA-Z0-9._-]+\.gguf$/i.test(sourceFilename)) {
+      throw new Error('Select a valid downloaded .gguf file to quantize.');
+    }
+
+    const sourcePath = this.getSafeFilePath(sourceFilename);
+    if (!fs.existsSync(sourcePath)) {
+      throw new Error(`Source GGUF file "${sourceFilename}" is not downloaded locally.`);
+    }
+
+    const quantizeBin =
+      this.llamaQuantizePath ?? detectLlamaQuantizeBinary(this.llamaServerPath);
+    this.llamaQuantizePath = quantizeBin;
+    if (!quantizeBin) {
+      const errMsg =
+        'llama-quantize binary not found. Install llama.cpp or set LLAMA_QUANTIZE_BIN.';
+      this.quantizationStatus = {
+        status: 'error',
+        sourceFile: sourceFilename,
+        outputFile: null,
+        targetFormat: params.targetFormat,
+        progressPct: 0,
+        message: null,
+        error: errMsg,
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+      };
+      throw new Error(errMsg);
+    }
+
+    const outputFile = this.deriveQuantizedFilename(sourceFilename, params.targetFormat);
+    const outputPath = this.getSafeFilePath(outputFile);
+    const tempOutPath = `${outputPath}.part`;
+
+    this.quantizationStatus = {
+      status: 'running',
+      sourceFile: sourceFilename,
+      outputFile,
+      targetFormat: params.targetFormat,
+      progressPct: 0,
+      message: `Quantizing ${sourceFilename} to ${params.targetFormat}...`,
+      error: null,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+    };
+
+    const logId = sourceModelCfg?.id ?? 'quantize';
+    this.appendLog(
+      logId,
+      'system',
+      `Starting llama-quantize: ${sourceFilename} -> ${outputFile} (${params.targetFormat})`
+    );
+
+    const runPromise = new Promise<void>((resolve, reject) => {
+      const child = spawn(quantizeBin, [sourcePath, tempOutPath, params.targetFormat], {
+        cwd: OMNIRUN_MODELS_DIR,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        shell: false,
+      });
+
+      const handleChunk = (stream: 'stdout' | 'stderr', chunk: Buffer) => {
+        const text = chunk.toString('utf8');
+        for (const line of text.split('\n')) {
+          const clean = line.trim();
+          if (!clean) continue;
+          this.appendLog(logId, stream, clean);
+          const tensorMatch = /\[\s*(\d+)\s*\/\s*(\d+)\s*\]/.exec(clean);
+          if (tensorMatch) {
+            const cur = Number(tensorMatch[1]);
+            const tot = Number(tensorMatch[2]);
+            if (tot > 0) {
+              this.quantizationStatus.progressPct = Math.min(99, Math.round((cur / tot) * 100));
+            }
+          }
+        }
+      };
+
+      child.stdout?.on('data', (chunk: Buffer) => handleChunk('stdout', chunk));
+      child.stderr?.on('data', (chunk: Buffer) => handleChunk('stderr', chunk));
+
+      child.once('error', (err) => {
+        try {
+          if (fs.existsSync(tempOutPath)) fs.unlinkSync(tempOutPath);
+        } catch {
+          // ignore cleanup failure
+        }
+        this.quantizationStatus = {
+          ...this.quantizationStatus,
+          status: 'error',
+          error: err.message,
+          finishedAt: new Date().toISOString(),
+        };
+        reject(err);
+      });
+
+      child.once('exit', (code) => {
+        if (code === 0 && fs.existsSync(tempOutPath)) {
+          fs.renameSync(tempOutPath, outputPath);
+          this.quantizationStatus = {
+            ...this.quantizationStatus,
+            status: 'completed',
+            progressPct: 100,
+            message: `Quantized ${outputFile} (${params.targetFormat})`,
+            error: null,
+            finishedAt: new Date().toISOString(),
+          };
+          resolve();
+        } else {
+          try {
+            if (fs.existsSync(tempOutPath)) fs.unlinkSync(tempOutPath);
+          } catch {
+            // ignore cleanup failure
+          }
+          const errMsg = `llama-quantize exited with code ${code ?? 'unknown'}.`;
+          this.quantizationStatus = {
+            ...this.quantizationStatus,
+            status: 'error',
+            error: errMsg,
+            finishedAt: new Date().toISOString(),
+          };
+          reject(new Error(errMsg));
+        }
+      });
+    });
+
+    this.quantizePromise = runPromise;
+    try {
+      await runPromise;
+    } finally {
+      this.quantizePromise = null;
+    }
+
+    const sizeBytes = fs.existsSync(outputPath) ? fs.statSync(outputPath).size : 0;
+    let registeredModelId: string | null = null;
+
+    if (params.registerInConfig !== false) {
+      const latestConfig = getConfig();
+      const existingByFile = latestConfig.models.find((m) => m.file === outputFile);
+      if (existingByFile) {
+        registeredModelId = existingByFile.id;
+      } else {
+        const baseId = (
+          sourceModelCfg?.id ?? outputFile.replace(/\.gguf$/i, '')
+        )
+          .toLowerCase()
+          .replace(/[^a-z0-9._:-]+/g, '-');
+        const quantTag = params.targetFormat.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+        let candidateId = `${baseId}-${quantTag}`.slice(0, 48);
+        let suffix = 2;
+        while (latestConfig.models.some((m) => m.id === candidateId)) {
+          candidateId = `${baseId}-${quantTag}-${suffix}`.slice(0, 48);
+          suffix += 1;
+        }
+        const nextModel: OmniRunModelConfig = {
+          id: candidateId,
+          repo: sourceModelCfg?.repo ?? 'local/quantized-gguf',
+          file: outputFile,
+          ...(sourceModelCfg?.mmproj_file ? { mmproj_file: sourceModelCfg.mmproj_file } : {}),
+          ...(sourceModelCfg?.embeddings ? { embeddings: true } : {}),
+          n_gpu_layers: sourceModelCfg?.n_gpu_layers ?? -1,
+          ctx_size: sourceModelCfg?.ctx_size ?? 4096,
+          ...(sourceModelCfg?.system_prompt ? { system_prompt: sourceModelCfg.system_prompt } : {}),
+        };
+        saveConfigObject({
+          ...latestConfig,
+          models: [...latestConfig.models, nextModel],
+        });
+        registeredModelId = candidateId;
+      }
+    }
+
+    return {
+      outputFile,
+      outputPath,
+      sizeBytes,
+      registeredModelId,
+      status: this.getQuantizationStatus(),
+    };
   }
 
   private appendLog(modelId: string, stream: ProcessLogEntry['stream'], rawLine: string): void {

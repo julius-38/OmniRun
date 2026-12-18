@@ -6,19 +6,24 @@ import type { ChatContentPart, ChatMessage, OmniRunMeta } from '../lib/types';
 import { getConfig } from './config';
 import { llamaManager } from './llamaManager';
 import { getDiscoveredOllamaModels } from './ollamaScanner';
-import { recordTelemetry } from './telemetry';
+import {
+  type AuthenticatedContext,
+  getClientIp,
+  securityManager,
+} from './securityManager';
+import { getRecentTelemetry, recordTelemetry } from './telemetry';
 import { getToolsRegistryPayload } from './tools';
 
 export function isCloudAvailable(): boolean {
-  return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
+  return Boolean(securityManager.resolveServerSecret('GEMINI_API_KEY'));
 }
 
 let cachedClient: GoogleGenAI | null = null;
 let cachedKey = '';
 
 function getGeminiClient(): GoogleGenAI | null {
-  if (!isCloudAvailable()) return null;
-  const key = process.env.GEMINI_API_KEY!.trim();
+  const key = securityManager.resolveServerSecret('GEMINI_API_KEY');
+  if (!key) return null;
   if (!cachedClient || cachedKey !== key) {
     cachedClient = new GoogleGenAI({
       apiKey: key,
@@ -733,7 +738,8 @@ function validateContentParts(rawContent: unknown): string | ChatContentPart[] |
 export function createOpenAIRouter(): express.Router {
   const router = express.Router();
 
-  router.get('/models', (_req: Request, res: Response) => {
+  router.get('/models', (req: Request, res: Response) => {
+    const authCtx = (req as Request & { omnirunAuth?: AuthenticatedContext }).omnirunAuth ?? null;
     const config = getConfig();
     const cloudReady = isCloudAvailable();
     const created = Math.floor(Date.now() / 1000);
@@ -807,12 +813,58 @@ export function createOpenAIRouter(): express.Router {
       );
     }
 
-    res.json({ object: 'list', data: models });
+    const filteredModels =
+      authCtx && authCtx.user.role !== 'admin'
+        ? models.filter((m) => securityManager.canAccessModel(authCtx, m.id))
+        : models;
+
+    res.json({ object: 'list', data: filteredModels });
   });
 
   router.post('/embeddings', async (req: Request, res: Response) => {
     const startTime = Date.now();
+    const authCtx = (req as Request & { omnirunAuth?: AuthenticatedContext }).omnirunAuth ?? null;
+    const ip = getClientIp(req);
     const body = req.body as { model?: unknown; input?: unknown };
+    const reqModel =
+      typeof body?.model === 'string' && body.model.trim() ? body.model.trim() : 'auto';
+
+    if (authCtx) {
+      if (!securityManager.canAccessModel(authCtx, reqModel)) {
+        securityManager.recordAudit({
+          actor: authCtx,
+          action: 'v1.embeddings',
+          resource: `model:${reqModel}`,
+          outcome: 'deny',
+          ip,
+          detail: 'Model permission or inference scope denied',
+        });
+        res.status(403).json({
+          error: {
+            message: `Access denied for embedding model "${reqModel}".`,
+            type: 'permission_denied',
+          },
+        });
+        return;
+      }
+      const gate = securityManager.enforceRateAndQuota(authCtx);
+      if (!gate.allowed) {
+        if (gate.retryAfterSec) res.setHeader('Retry-After', String(gate.retryAfterSec));
+        securityManager.recordAudit({
+          actor: authCtx,
+          action: 'v1.embeddings',
+          resource: `model:${reqModel}`,
+          outcome: 'deny',
+          ip,
+          detail: gate.error,
+        });
+        res.status(gate.statusCode ?? 429).json({
+          error: { message: gate.error || 'Rate limit exceeded.', type: 'rate_limit_exceeded' },
+        });
+        return;
+      }
+      securityManager.recordTokenUsage(authCtx.user.id, 64);
+    }
 
     const rawInputs: string[] = [];
     if (typeof body?.input === 'string') {
@@ -1090,6 +1142,9 @@ export function createOpenAIRouter(): express.Router {
       rawMessages.push({ role: msg.role, content: validContent });
     }
 
+    const authCtx = (req as Request & { omnirunAuth?: AuthenticatedContext }).omnirunAuth ?? null;
+    const ip = getClientIp(req);
+
     let messages: ChatMessage[] = rawMessages;
     let reactStopSequences: string[] | undefined;
 
@@ -1097,7 +1152,10 @@ export function createOpenAIRouter(): express.Router {
       const requestedIds = body.omnirun_tools.map((t) => String(t).trim()).filter(Boolean);
       const registry = getToolsRegistryPayload();
       const activeDescriptors = registry.tools.filter(
-        (t) => t.enabled && requestedIds.includes(t.id)
+        (t) =>
+          t.enabled &&
+          requestedIds.includes(t.id) &&
+          (!authCtx || securityManager.canExecuteTool(authCtx, t.id))
       );
       if (activeDescriptors.length > 0) {
         const reactPrompt = buildReActSystemPrompt(activeDescriptors, registry.rssPresets);
@@ -1115,16 +1173,77 @@ export function createOpenAIRouter(): express.Router {
       typeof body.temperature === 'number' && Number.isFinite(body.temperature)
         ? body.temperature
         : config.cloud.temperature;
-    const maxTokens =
+    let maxTokens =
       typeof body.max_tokens === 'number' && Number.isFinite(body.max_tokens)
         ? body.max_tokens
         : undefined;
+
+    if (authCtx) {
+      if (!securityManager.canAccessModel(authCtx, requestedModel)) {
+        securityManager.recordAudit({
+          actor: authCtx,
+          action: 'v1.chat.completions',
+          resource: `model:${requestedModel}`,
+          outcome: 'deny',
+          ip,
+          detail: 'Model permission or inference scope denied',
+        });
+        res.status(403).json({
+          error: {
+            message: `Access denied: user "${authCtx.user.username}" is not permitted to invoke model "${requestedModel}".`,
+            type: 'permission_denied',
+          },
+        });
+        return;
+      }
+
+      const gate = securityManager.enforceRateAndQuota(authCtx, maxTokens);
+      if (!gate.allowed) {
+        if (gate.retryAfterSec) res.setHeader('Retry-After', String(gate.retryAfterSec));
+        securityManager.recordAudit({
+          actor: authCtx,
+          action: 'v1.chat.completions',
+          resource: `model:${requestedModel}`,
+          outcome: 'deny',
+          ip,
+          detail: gate.error,
+        });
+        res.status(gate.statusCode ?? 429).json({
+          error: {
+            message: gate.error || 'Rate limit or daily token quota exceeded.',
+            type: 'rate_limit_exceeded',
+          },
+        });
+        return;
+      }
+      maxTokens = gate.effectiveMaxTokens;
+    }
 
     const estPromptTokens = estimateTokensFromMessages(messages);
     const matchedTrigger = findMatchedComplexityTrigger(
       messages,
       config.routing.complexity_triggers
     );
+
+    const prevTopTelemetryId = getRecentTelemetry()[0]?.id;
+    const finalizeTenantBilling = () => {
+      if (!authCtx) return;
+      const latest = getRecentTelemetry()[0];
+      const consumed =
+        latest && latest.id !== prevTopTelemetryId
+          ? Math.max(1, latest.promptTokens + latest.completionTokens)
+          : estPromptTokens;
+      securityManager.recordTokenUsage(authCtx.user.id, consumed);
+      securityManager.recordAudit({
+        actor: authCtx,
+        action: 'v1.chat.completions',
+        resource: `model:${latest?.model ?? requestedModel}`,
+        outcome: latest?.status === 'error' ? 'error' : 'allow',
+        ip,
+        detail: `tokens=${consumed}, stream=${stream}`,
+      });
+    };
+    res.once('finish', finalizeTenantBilling);
 
     const recordErrorMetric = (
       engine: 'local' | 'cloud',

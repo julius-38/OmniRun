@@ -33,6 +33,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
+import { authFetch } from '@/lib/authClient';
 import { formatToolObservationForModel, parseReActOutput } from '@/lib/reactTools';
 import type {
   AvatarBotState,
@@ -104,7 +105,6 @@ interface SavedThread {
   messages: TranscriptMessage[];
 }
 
-const STORAGE_KEY = 'omnirun.chat.threads.v1';
 const MAX_SAVED_THREADS = 30;
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const MAX_ATTACHMENTS = 4;
@@ -163,27 +163,23 @@ function formatThreadDate(iso: string): string {
 
 function persistThreadsSafe(threads: SavedThread[]): void {
   if (typeof window === 'undefined') return;
-  const trimmed = threads.slice(0, MAX_SAVED_THREADS);
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(trimmed));
-  } catch {
-    // Strip large binary base64 payloads if quota exceeded, keeping metadata and text
-    const compact = trimmed.map((t) => ({
-      ...t,
-      messages: t.messages.map((m) => ({
-        ...m,
-        attachments: m.attachments?.map((a) => ({
-          ...a,
-          dataUrl: a.kind === 'text' ? a.dataUrl.slice(0, 4000) : '',
-        })),
+  const compact = threads.slice(0, MAX_SAVED_THREADS).map((t) => ({
+    ...t,
+    messages: t.messages.map((m) => ({
+      ...m,
+      attachments: m.attachments?.map((a) => ({
+        ...a,
+        dataUrl: a.kind === 'text' ? a.dataUrl.slice(0, 4000) : '',
       })),
-    }));
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(compact));
-    } catch {
-      // ignore if storage completely blocked
-    }
-  }
+    })),
+  }));
+  void authFetch('/api/tenant/threads', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ threads: compact }),
+  }).catch(() => {
+    // ignore transient tenant storage write failure
+  });
 }
 
 function triggerDownload(filename: string, mimeType: string, content: string): void {
@@ -478,29 +474,29 @@ export function ChatTester({
       ? 'auto'
       : selectedModel;
 
-  // Hydrate saved chat threads & voice preferences from localStorage cleanly after mount
+  // Hydrate isolated per-tenant chat threads from server + local UI voice/tool preferences
   useEffect(() => {
     let active = true;
-    Promise.resolve().then(() => {
-      if (!active || typeof window === 'undefined') return;
+    const hydrate = async () => {
       try {
-        const raw = window.localStorage.getItem(STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw) as SavedThread[];
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            setThreads(parsed);
-            setActiveThreadId(parsed[0].id);
-            setMessages(parsed[0].messages ?? []);
-            setSelectedModel(parsed[0].model || 'auto');
-            setSystemPrompt(parsed[0].systemPrompt || '');
+        const res = await authFetch('/api/tenant/threads', { cache: 'no-store' });
+        if (active && res.ok) {
+          const data = (await res.json()) as { threads?: SavedThread[] };
+          if (Array.isArray(data.threads) && data.threads.length > 0) {
+            setThreads(data.threads);
+            setActiveThreadId(data.threads[0].id);
+            setMessages(data.threads[0].messages ?? []);
+            setSelectedModel(data.threads[0].model || 'auto');
+            setSystemPrompt(data.threads[0].systemPrompt || '');
           }
         }
       } catch {
-        // ignore invalid localStorage
+        // ignore transient tenant hydration error
       } finally {
         hydratedRef.current = true;
       }
 
+      if (!active || typeof window === 'undefined') return;
       const loadedVoice = loadVoicePreferences();
       setVoicePrefs(loadedVoice);
       voicePrefsRef.current = loadedVoice;
@@ -516,7 +512,8 @@ export function ChatTester({
       } catch {
         // ignore invalid tools selection
       }
-    });
+    };
+    void hydrate();
     return () => {
       active = false;
     };
@@ -937,7 +934,7 @@ export function ChatTester({
         setIsSpeaking(true);
 
         try {
-          const res = await fetch('/api/voice/tts', {
+          const res = await authFetch('/api/voice/tts', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1098,7 +1095,7 @@ export function ChatTester({
             setIsTranscribing(true);
             try {
               const audioBase64 = await blobToBase64(recordedBlob);
-              const res = await fetch('/api/voice/transcribe', {
+              const res = await authFetch('/api/voice/transcribe', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -1185,7 +1182,7 @@ export function ChatTester({
         let finalMeta: OmniRunMeta | undefined;
 
         try {
-          const response = await fetch('/v1/chat/completions', {
+          const response = await authFetch('/v1/chat/completions', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1384,7 +1381,7 @@ export function ChatTester({
         );
 
         try {
-          const res = await fetch('/api/tools/execute', {
+          const res = await authFetch('/api/tools/execute', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({

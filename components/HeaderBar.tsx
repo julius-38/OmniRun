@@ -5,13 +5,18 @@ import {
   ChevronDown,
   Cpu,
   FileCode2,
+  FlaskConical,
+  Gauge,
+  Hammer,
   LayoutDashboard,
   Lock,
+  LogOut,
   Maximize2,
   Minimize2,
   Palette,
   PanelRightClose,
   PanelRightOpen,
+  Shield,
   Terminal,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
@@ -20,9 +25,9 @@ import {
   OMNIRUN_THEMES,
   type OmniRunThemeId,
 } from '@/lib/theme';
-import type { RuntimeMode } from '@/lib/types';
+import type { RuntimeMode, SecurityUserView } from '@/lib/types';
 
-export type ActiveTab = 'dashboard' | 'yaml';
+export type ActiveTab = 'dashboard' | 'benchmark' | 'train' | 'build' | 'yaml' | 'security';
 
 interface HeaderBarProps {
   runtimeMode: RuntimeMode;
@@ -35,6 +40,8 @@ interface HeaderBarProps {
   onToggleInspector: () => void;
   focusMode: boolean;
   onToggleFocusMode: () => void;
+  currentUser: SecurityUserView | null;
+  onSignOut: () => void;
 }
 
 export function HeaderBar({
@@ -48,6 +55,8 @@ export function HeaderBar({
   onToggleInspector,
   focusMode,
   onToggleFocusMode,
+  currentUser,
+  onSignOut,
 }: HeaderBarProps) {
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -143,6 +152,42 @@ export function HeaderBar({
           </button>
           <button
             type="button"
+            onClick={() => onTabChange('benchmark')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+              activeTab === 'benchmark'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-subtle)]'
+                : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Gauge className="h-3.5 w-3.5 shrink-0" />
+            Benchmark
+          </button>
+          <button
+            type="button"
+            onClick={() => onTabChange('train')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+              activeTab === 'train'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-subtle)]'
+                : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <FlaskConical className="h-3.5 w-3.5 shrink-0" />
+            Train
+          </button>
+          <button
+            type="button"
+            onClick={() => onTabChange('build')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+              activeTab === 'build'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-subtle)]'
+                : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Hammer className="h-3.5 w-3.5 shrink-0" />
+            Build
+          </button>
+          <button
+            type="button"
             onClick={() => onTabChange('yaml')}
             className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
               activeTab === 'yaml'
@@ -152,6 +197,18 @@ export function HeaderBar({
           >
             <FileCode2 className="h-3.5 w-3.5 shrink-0" />
             YAML Config
+          </button>
+          <button
+            type="button"
+            onClick={() => onTabChange('security')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+              activeTab === 'security'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-subtle)]'
+                : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Shield className="h-3.5 w-3.5 shrink-0" />
+            Security
           </button>
         </nav>
 
@@ -323,6 +380,34 @@ export function HeaderBar({
               </div>
             )}
           </div>
+
+          {currentUser && (
+            <div className="flex items-center gap-1.5 border-l border-[var(--border-subtle)] pl-2">
+              <button
+                type="button"
+                onClick={() => onTabChange('security')}
+                title={`Signed in as ${currentUser.username} (${currentUser.role})`}
+                className="hidden xl:inline-flex h-9 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              >
+                <span className="font-mono font-medium text-[var(--text-primary)]">
+                  {currentUser.username}
+                </span>
+                <span className="text-[10px] uppercase font-semibold text-[var(--accent-ink)]">
+                  {currentUser.role}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={onSignOut}
+                title="Sign out"
+                aria-label="Sign out"
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              >
+                <LogOut className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden 2xl:inline">Sign Out</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </header>

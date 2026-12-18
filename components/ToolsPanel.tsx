@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { useState } from 'react';
+import { authFetch } from '@/lib/authClient';
 import type {
   BuiltinToolId,
   CustomWebhookTool,
@@ -76,13 +77,13 @@ export function ToolsPanel({ registry, onConfigUpdated }: ToolsPanelProps) {
     setPanelError(null);
     setPanelNotice(null);
     try {
-      const getRes = await fetch('/api/config', { cache: 'no-store' });
+      const getRes = await authFetch('/api/config', { cache: 'no-store' });
       const getData = (await getRes.json()) as { config?: OmniRunConfig; error?: string };
       if (!getRes.ok || !getData.config) {
         throw new Error(getData.error || 'Failed to read omnirun.yaml');
       }
       const nextConfig = updater(getData.config);
-      const putRes = await fetch('/api/config', {
+      const putRes = await authFetch('/api/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ config: nextConfig }),
@@ -200,7 +201,7 @@ export function ToolsPanel({ registry, onConfigUpdated }: ToolsPanelProps) {
         }
         parsedArgs = raw as Record<string, unknown>;
       }
-      const res = await fetch('/api/tools/execute', {
+      const res = await authFetch('/api/tools/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

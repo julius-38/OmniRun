@@ -8,6 +8,7 @@ import {
   Download,
   Eye,
   HardDrive,
+  Layers,
   Loader2,
   Play,
   RefreshCw,
@@ -16,10 +17,12 @@ import {
   Terminal,
   Trash2,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import type {
   ConfiguredModelState,
   OllamaModelInfo,
+  QuantizationStatus,
+  QuantizeFormat,
   RuntimeMode,
   StorageBreakdown,
 } from '@/lib/types';
@@ -29,6 +32,8 @@ interface ModelManagerProps {
   configuredModels: ConfiguredModelState[];
   ollamaModels: OllamaModelInfo[];
   storage: StorageBreakdown | null;
+  llamaQuantizePath?: string | null;
+  quantizationStatus?: QuantizationStatus | null;
   onBrowseHf: () => void;
   onDownloadModel: (id: string) => Promise<void>;
   onCancelDownload: (id: string) => Promise<void>;
@@ -36,6 +41,11 @@ interface ModelManagerProps {
   onLoadModel: (id: string) => Promise<void>;
   onUnloadModel: (id: string) => Promise<void>;
   onRescanOllama: () => Promise<void>;
+  onQuantizeModel: (params: {
+    filename: string;
+    targetFormat: QuantizeFormat;
+    registerInConfig: boolean;
+  }) => Promise<{ outputFile: string; registeredModelId: string | null }>;
 }
 
 function formatSize(bytes: number | null): string {
@@ -50,6 +60,8 @@ export function ModelManager({
   configuredModels,
   ollamaModels,
   storage,
+  llamaQuantizePath,
+  quantizationStatus,
   onBrowseHf,
   onDownloadModel,
   onCancelDownload,
@@ -57,6 +69,7 @@ export function ModelManager({
   onLoadModel,
   onUnloadModel,
   onRescanOllama,
+  onQuantizeModel,
 }: ModelManagerProps) {
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
   const [startingDownloadIds, setStartingDownloadIds] = useState<Record<string, boolean>>({});
@@ -67,7 +80,24 @@ export function ModelManager({
   const [showSetupGuide, setShowSetupGuide] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
+  const [quantPanelOpen, setQuantPanelOpen] = useState(false);
+  const [selectedGgufOverride, setSelectedGgufOverride] = useState<string | null>(null);
+  const [targetQuant, setTargetQuant] = useState<QuantizeFormat>('Q4_K_M');
+  const [registerQuantized, setRegisterQuantized] = useState(true);
+  const [quantizing, setQuantizing] = useState(false);
+  const [quantResultMsg, setQuantResultMsg] = useState<string | null>(null);
+
   const isSandbox = runtimeMode === 'cloud-sandbox';
+
+  const downloadableGgufs = useMemo(() => {
+    const files = storage?.files ?? [];
+    return files.filter((f) => /\.gguf$/i.test(f.name) && !/mmproj/i.test(f.name));
+  }, [storage]);
+
+  const selectedGgufFile =
+    selectedGgufOverride && downloadableGgufs.some((f) => f.name === selectedGgufOverride)
+      ? selectedGgufOverride
+      : downloadableGgufs[0]?.name ?? '';
 
   const handleDownload = async (id: string) => {
     setActionError(null);
@@ -149,6 +179,32 @@ export function ModelManager({
       setActionError(err instanceof Error ? err.message : 'Failed to scan Ollama directory.');
     } finally {
       setRescanning(false);
+    }
+  };
+
+  const handleQuantize = async () => {
+    if (!selectedGgufFile) {
+      setActionError('Select a downloaded .gguf file to quantize.');
+      return;
+    }
+    setActionError(null);
+    setQuantResultMsg(null);
+    setQuantizing(true);
+    try {
+      const result = await onQuantizeModel({
+        filename: selectedGgufFile,
+        targetFormat: targetQuant,
+        registerInConfig: registerQuantized,
+      });
+      setQuantResultMsg(
+        `Created ${result.outputFile} (${targetQuant})${
+          result.registeredModelId ? ` · added as "${result.registeredModelId}"` : ''
+        }`
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'GGUF quantization failed.');
+    } finally {
+      setQuantizing(false);
     }
   };
 
@@ -261,16 +317,163 @@ export function ModelManager({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onBrowseHf}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent-border)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap shrink-0"
-          >
-            <Search className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-            Browse HF
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setQuantPanelOpen((v) => !v)}
+              aria-expanded={quantPanelOpen}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                quantPanelOpen
+                  ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                  : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:border-[var(--accent-border)] hover:bg-[var(--bg-hover)]'
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+              Quantize GGUF
+            </button>
+
+            <button
+              type="button"
+              onClick={onBrowseHf}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent-border)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap shrink-0"
+            >
+              <Search className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+              Browse HF
+            </button>
+          </div>
         </div>
       </div>
+
+      {quantPanelOpen && (
+        <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-5 py-4 space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-semibold text-[var(--text-primary)]">
+                On-the-Fly GGUF Quantizer
+              </div>
+              <div className="text-[11px] text-[var(--text-muted)]">
+                Convert downloaded GGUF weights to Q4_K_M or Q8_0 using llama-quantize
+              </div>
+            </div>
+            <span
+              className="rounded border px-2 py-0.5 font-mono text-[10px] font-medium whitespace-nowrap"
+              style={{
+                backgroundColor: llamaQuantizePath
+                  ? 'var(--status-local-bg)'
+                  : 'var(--status-warn-bg)',
+                borderColor: llamaQuantizePath
+                  ? 'var(--status-local-border)'
+                  : 'var(--status-warn-border)',
+                color: llamaQuantizePath
+                  ? 'var(--status-local-text)'
+                  : 'var(--status-warn-text)',
+              }}
+            >
+              {llamaQuantizePath ? 'llama-quantize ready' : 'llama-quantize not found'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 items-end">
+            <div className="sm:col-span-6">
+              <label className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1">
+                Downloaded Source GGUF
+              </label>
+              <select
+                value={selectedGgufFile}
+                onChange={(e) => setSelectedGgufOverride(e.target.value)}
+                disabled={quantizing || downloadableGgufs.length === 0}
+                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+              >
+                {downloadableGgufs.length === 0 ? (
+                  <option value="">No downloaded .gguf files in cache</option>
+                ) : (
+                  downloadableGgufs.map((file) => (
+                    <option key={file.name} value={file.name}>
+                      {file.name} ({formatSize(file.sizeBytes)})
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+
+            <div className="sm:col-span-3">
+              <label className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1">
+                Target Format
+              </label>
+              <div className="grid grid-cols-2 gap-1.5">
+                {(['Q4_K_M', 'Q8_0'] as QuantizeFormat[]).map((fmt) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    disabled={quantizing}
+                    onClick={() => setTargetQuant(fmt)}
+                    className={`rounded-lg border px-2 py-1.5 font-mono text-xs font-medium transition-colors ${
+                      targetQuant === fmt
+                        ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                        : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {fmt}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="sm:col-span-3">
+              <button
+                type="button"
+                onClick={() => void handleQuantize()}
+                disabled={quantizing || !selectedGgufFile || !llamaQuantizePath}
+                title={
+                  !llamaQuantizePath
+                    ? 'Install llama.cpp or set LLAMA_QUANTIZE_BIN to quantize locally'
+                    : 'Convert selected GGUF file'
+                }
+                className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 text-xs font-semibold text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
+              >
+                {quantizing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                ) : (
+                  <Layers className="h-3.5 w-3.5 shrink-0" />
+                )}
+                {quantizing ? 'Quantizing...' : 'Convert'}
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <label className="inline-flex items-center gap-2 text-[var(--text-secondary)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={registerQuantized}
+                onChange={(e) => setRegisterQuantized(e.target.checked)}
+                disabled={quantizing}
+                className="h-3.5 w-3.5 accent-[var(--accent)]"
+              />
+              Register quantized GGUF in omnirun.yaml
+            </label>
+
+            {quantizationStatus?.status === 'running' && (
+              <span className="font-mono text-[var(--accent)] tabular-nums">
+                {quantizationStatus.message} ({quantizationStatus.progressPct}%)
+              </span>
+            )}
+          </div>
+
+          {quantResultMsg && (
+            <div
+              className="rounded-lg border px-3 py-2 text-xs"
+              style={{
+                backgroundColor: 'var(--status-local-bg)',
+                borderColor: 'var(--status-local-border)',
+                color: 'var(--status-local-text)',
+              }}
+            >
+              {quantResultMsg}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="divide-y divide-[var(--border-subtle)]">
         {configuredModels.length === 0 ? (
@@ -413,16 +616,31 @@ export function ModelManager({
                           </button>
                         </div>
                       ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(model.id)}
-                          disabled={isBusy}
-                          title="Delete cached GGUF file(s)"
-                          aria-label={`Delete cached files for ${model.id}`}
-                          className="inline-flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45 transition-colors"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedGgufOverride(model.file);
+                              setQuantPanelOpen(true);
+                            }}
+                            disabled={isBusy || quantizing}
+                            title={`Quantize ${model.file} to Q4_K_M or Q8_0`}
+                            aria-label={`Quantize ${model.id}`}
+                            className="inline-flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 text-[var(--text-muted)] hover:border-[var(--accent-border)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45 transition-colors"
+                          >
+                            <Layers className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(model.id)}
+                            disabled={isBusy}
+                            title="Delete cached GGUF file(s)"
+                            aria-label={`Delete cached files for ${model.id}`}
+                            className="inline-flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45 transition-colors"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </>
                       )
                     )}
 

@@ -1,7 +1,14 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { promisify } from 'node:util';
-import type { HardwareTelemetry, TelemetryEntry, TelemetryPayload } from '../lib/types';
+import type {
+  HardwareProfile,
+  HardwareTelemetry,
+  TelemetryEntry,
+  TelemetryPayload,
+} from '../lib/types';
 import { getConfig } from './config';
 import { llamaManager } from './llamaManager';
 
@@ -9,6 +16,7 @@ const execFileAsync = promisify(execFile);
 const MAX_TELEMETRY_ENTRIES = 50;
 
 const metricsBuffer: TelemetryEntry[] = [];
+let cachedStartupProfile: HardwareProfile | null = null;
 
 interface CpuSnapshot {
   idle: number;
@@ -46,6 +54,34 @@ function computeCpuUsagePct(): number {
   }
   const usage = ((totalDelta - idleDelta) / totalDelta) * 100;
   return Math.max(0, Math.min(100, Math.round(usage * 10) / 10));
+}
+
+function inspectDiskSpace(): NonNullable<HardwareTelemetry['disk']> {
+  const targetDir = path.resolve(os.homedir(), '.omnirun');
+  let probePath = targetDir;
+  if (!fs.existsSync(probePath)) {
+    probePath = os.homedir();
+  }
+  try {
+    const stats = fs.statfsSync(probePath);
+    const bsize = Number(stats.bsize) || 4096;
+    const totalBytes = Number(stats.blocks) * bsize;
+    const freeBytes = Number(stats.bavail ?? stats.bfree) * bsize;
+    const freeGB = Math.round((freeBytes / (1024 ** 3)) * 10) / 10;
+    return {
+      path: probePath,
+      freeBytes,
+      totalBytes,
+      freeGB,
+    };
+  } catch {
+    return {
+      path: probePath,
+      freeBytes: 0,
+      totalBytes: 0,
+      freeGB: 0,
+    };
+  }
 }
 
 async function queryNvidiaGpu(): Promise<HardwareTelemetry['gpu']> {
@@ -96,6 +132,62 @@ async function queryNvidiaGpu(): Promise<HardwareTelemetry['gpu']> {
   }
 }
 
+export function computeHardwareProfile(hardware: HardwareTelemetry): HardwareProfile {
+  const vramGB = hardware.gpu.available
+    ? Math.round((hardware.gpu.memoryTotalMB / 1024) * 10) / 10
+    : 0;
+  const ramGB = Math.round((hardware.memory.totalBytes / (1024 ** 3)) * 10) / 10;
+  const freeDiskGB = hardware.disk?.freeGB ?? 0;
+
+  let tier: HardwareProfile['tier'] = 'low-vram';
+  let max_seq_length = 1024;
+  let batch_size = 1;
+  let cpu_offload = true;
+  let cpu_offload_for_large_models = true;
+  let allow_full_merge = ramGB >= 32;
+
+  if (!hardware.gpu.available || vramGB <= 8.5) {
+    tier = 'low-vram';
+    max_seq_length = 1024;
+    batch_size = 1;
+    cpu_offload = true;
+    cpu_offload_for_large_models = true;
+    allow_full_merge = ramGB >= 32;
+  } else if (vramGB < 23.5) {
+    tier = 'mid-vram';
+    max_seq_length = 2048;
+    batch_size = 2;
+    cpu_offload = false;
+    cpu_offload_for_large_models = true;
+    allow_full_merge = ramGB >= 32;
+  } else {
+    tier = 'high-vram';
+    max_seq_length = 4096;
+    batch_size = 4;
+    cpu_offload = false;
+    cpu_offload_for_large_models = false;
+    allow_full_merge = true;
+  }
+
+  const vramLabel = hardware.gpu.available ? `${Math.round(vramGB)} GB VRAM` : '0 GB VRAM';
+  const ramLabel = `${Math.round(ramGB)} GB RAM`;
+
+  return {
+    tier,
+    vramGB,
+    ramGB,
+    freeDiskGB,
+    gpuAvailable: hardware.gpu.available,
+    gpuName: hardware.gpu.name,
+    max_seq_length,
+    batch_size,
+    cpu_offload,
+    cpu_offload_for_large_models,
+    allow_full_merge,
+    badgeLabel: `Auto-tuned for ${vramLabel} / ${ramLabel}`,
+  };
+}
+
 export async function getHardwareTelemetry(): Promise<HardwareTelemetry> {
   const cpus = os.cpus();
   const totalBytes = os.totalmem();
@@ -104,7 +196,7 @@ export async function getHardwareTelemetry(): Promise<HardwareTelemetry> {
   const memoryUsagePct =
     totalBytes > 0 ? Math.round((usedBytes / totalBytes) * 1000) / 10 : 0;
 
-  const gpu = await queryNvidiaGpu();
+  const [gpu, disk] = await Promise.all([queryNvidiaGpu(), Promise.resolve(inspectDiskSpace())]);
 
   return {
     cpu: {
@@ -118,8 +210,27 @@ export async function getHardwareTelemetry(): Promise<HardwareTelemetry> {
       totalBytes,
       usagePct: memoryUsagePct,
     },
+    disk,
     gpu,
   };
+}
+
+export async function initStartupHardwareProfile(): Promise<HardwareProfile> {
+  const hardware = await getHardwareTelemetry();
+  const profile = computeHardwareProfile(hardware);
+  cachedStartupProfile = profile;
+  console.log(
+    `[OmniRun] Hardware Auto-Tuner: ${profile.badgeLabel} · ${profile.freeDiskGB} GB free disk (tier=${profile.tier}, seq=${profile.max_seq_length}, batch=${profile.batch_size}, cpu_offload=${profile.cpu_offload}, allow_full_merge=${profile.allow_full_merge})`
+  );
+  return profile;
+}
+
+export async function getHardwareProfile(): Promise<HardwareProfile> {
+  if (cachedStartupProfile) {
+    return cachedStartupProfile;
+  }
+  const hardware = await getHardwareTelemetry();
+  return computeHardwareProfile(hardware);
 }
 
 export function recordTelemetry(entry: TelemetryEntry): void {
@@ -135,11 +246,14 @@ export function getRecentTelemetry(): TelemetryEntry[] {
 
 export async function buildTelemetryPayload(cloudAvailable: boolean): Promise<TelemetryPayload> {
   const hardware = await getHardwareTelemetry();
+  const hardwareProfile = computeHardwareProfile(hardware);
+  cachedStartupProfile = hardwareProfile;
   const config = getConfig();
 
   return {
     runtimeMode: llamaManager.runtimeMode,
     llamaServerPath: llamaManager.llamaServerPath,
+    llamaQuantizePath: llamaManager.llamaQuantizePath,
     cloudAvailable,
     configSummary: {
       default_mode: config.routing.default_mode,
@@ -149,7 +263,9 @@ export async function buildTelemetryPayload(cloudAvailable: boolean): Promise<Te
       reasoning_cloud_model: config.cloud.reasoning_model,
     },
     hardware,
+    hardwareProfile,
     storage: llamaManager.getStorageBreakdown(),
+    quantizationStatus: llamaManager.getQuantizationStatus(),
     activeModels: llamaManager.getActiveProcesses(),
     configuredModels: llamaManager.getConfiguredModelsState(),
     ollamaModels: llamaManager.getOllamaModelsState(),

@@ -2,6 +2,7 @@
 
 import { Check, Eye, Loader2, Plus, Search, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { authFetch } from '@/lib/authClient';
 import type { HfModelFile, HfRepoSummary, OmniRunConfig } from '@/lib/types';
 
 interface HfModelBrowserProps {
@@ -53,7 +54,7 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
     setSearching(true);
     setSearchError(null);
     try {
-      const res = await fetch(`/api/hf/search?q=${encodeURIComponent(searchTerm)}`);
+      const res = await authFetch(`/api/hf/search?q=${encodeURIComponent(searchTerm)}`);
       const data = (await res.json()) as { repos?: HfRepoSummary[]; error?: string };
       if (!res.ok) throw new Error(data.error || 'Search failed.');
       setRepos(data.repos ?? []);
@@ -67,7 +68,7 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
   useEffect(() => {
     if (!open) return;
     let active = true;
-    fetch(`/api/hf/search?q=${encodeURIComponent('Qwen2.5')}`)
+    authFetch(`/api/hf/search?q=${encodeURIComponent('Qwen2.5')}`)
       .then(async (res) => {
         const data = (await res.json()) as { repos?: HfRepoSummary[]; error?: string };
         if (!res.ok) throw new Error(data.error || 'Search failed.');
@@ -98,7 +99,7 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
     setFilesError(null);
     setSaveMessage(null);
     try {
-      const res = await fetch(`/api/hf/files?repo=${encodeURIComponent(repoId)}`);
+      const res = await authFetch(`/api/hf/files?repo=${encodeURIComponent(repoId)}`);
       const data = (await res.json()) as { files?: HfModelFile[]; error?: string };
       if (!res.ok) throw new Error(data.error || 'Failed to load files.');
       const all = data.files ?? [];
@@ -127,7 +128,7 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
     setFilesError(null);
     setSaveMessage(null);
     try {
-      const cfgRes = await fetch('/api/config');
+      const cfgRes = await authFetch('/api/config');
       const cfgData = (await cfgRes.json()) as { config: OmniRunConfig; error?: string };
       if (!cfgRes.ok) throw new Error(cfgData.error || 'Failed to read omnirun.yaml.');
 
@@ -152,7 +153,7 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
         ],
       };
 
-      const saveRes = await fetch('/api/config', {
+      const saveRes = await authFetch('/api/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ config: nextConfig }),

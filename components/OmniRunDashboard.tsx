@@ -4,6 +4,11 @@ import { PanelRightClose } from 'lucide-react';
 import { motion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  authFetch,
+  clearSessionToken,
+  onUnauthorized,
+} from '@/lib/authClient';
+import {
   applyThemeToDocument,
   DEFAULT_LAYOUT_PREFS,
   loadStoredLayout,
@@ -13,18 +18,48 @@ import {
   saveStoredTheme,
   type WorkspaceLayoutPrefs,
 } from '@/lib/theme';
-import type { TelemetryPayload, ToolsRegistryPayload } from '@/lib/types';
+import type {
+  AuthStatusPayload,
+  NetworkPostureInfo,
+  QuantizeFormat,
+  SecurityPolicyConfig,
+  SecurityUserView,
+  TelemetryPayload,
+  ToolsRegistryPayload,
+} from '@/lib/types';
+import { AuthGate } from './AuthGate';
+import { BenchmarkStudio } from './BenchmarkStudio';
+import { BuildStudio } from './BuildStudio';
 import { ChatTester } from './ChatTester';
 import { HardwareCards } from './HardwareCards';
 import { type ActiveTab, HeaderBar } from './HeaderBar';
 import { HfModelBrowser } from './HfModelBrowser';
 import { ModelManager } from './ModelManager';
 import { ProcessLogs } from './ProcessLogs';
+import { SecurityStudio } from './SecurityStudio';
 import { TelemetryLog } from './TelemetryLog';
 import { ToolsPanel } from './ToolsPanel';
+import { TrainStudio } from './TrainStudio';
 import { YamlConfigEditor } from './YamlConfigEditor';
 
 export function OmniRunDashboard() {
+  const [authReady, setAuthReady] = useState(false);
+  const [setupRequired, setSetupRequired] = useState(false);
+  const [currentUser, setCurrentUser] = useState<SecurityUserView | null>(null);
+  const [networkPosture, setNetworkPosture] = useState<NetworkPostureInfo>({
+    host: '127.0.0.1',
+    port: 3000,
+    isLoopbackOnly: true,
+    authEnforced: true,
+    adminPasswordEnvOverride: false,
+    masterKeySource: 'local-keyfile',
+  });
+  const [securityPolicy, setSecurityPolicy] = useState<SecurityPolicyConfig>({
+    corsAllowedOrigins: [],
+    requireAuthOnLoopback: true,
+    defaultLimits: { rpm: 60, maxTokensPerRequest: 4096, dailyTokenQuota: 250000 },
+  });
+
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
   const [telemetry, setTelemetry] = useState<TelemetryPayload | null>(null);
   const [toolsRegistry, setToolsRegistry] = useState<ToolsRegistryPayload | null>(null);
@@ -131,21 +166,64 @@ export function OmniRunDashboard() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleToggleFocusMode]);
 
-  const fetchToolsRegistry = useCallback(async () => {
+  const refreshAuthStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/tools', { cache: 'no-store' });
+      const res = await authFetch('/api/auth/status', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as AuthStatusPayload;
+      setSetupRequired(data.setupRequired);
+      setCurrentUser(data.user);
+      setNetworkPosture(data.network);
+      setSecurityPolicy(data.policy);
+    } finally {
+      setAuthReady(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAuthStatus();
+    return onUnauthorized(() => {
+      setCurrentUser(null);
+      setTelemetry(null);
+      void refreshAuthStatus();
+    });
+  }, [refreshAuthStatus]);
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await authFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore logout network errors
+    }
+    clearSessionToken();
+    setCurrentUser(null);
+    setTelemetry(null);
+    setToolsRegistry(null);
+    setActiveTab('dashboard');
+    await refreshAuthStatus();
+  }, [refreshAuthStatus]);
+
+  const canAccessWorkspace =
+    authReady && (Boolean(currentUser) || (!networkPosture.authEnforced && !setupRequired));
+
+  const fetchToolsRegistry = useCallback(async () => {
+    if (!canAccessWorkspace) return;
+    try {
+      const res = await authFetch('/api/tools', { cache: 'no-store' });
       if (!res.ok) return;
       const data = (await res.json()) as ToolsRegistryPayload;
       setToolsRegistry(data);
     } catch {
       // ignore transient tools poll failure
     }
-  }, []);
+  }, [canAccessWorkspace]);
 
   const fetchTelemetry = useCallback(async () => {
+    if (!canAccessWorkspace) return;
     try {
-      const res = await fetch('/api/telemetry', { cache: 'no-store' });
+      const res = await authFetch('/api/telemetry', { cache: 'no-store' });
       if (!res.ok) {
+        if (res.status === 401) return;
         throw new Error(`Telemetry error (${res.status})`);
       }
       const data = (await res.json()) as TelemetryPayload;
@@ -156,9 +234,10 @@ export function OmniRunDashboard() {
         err instanceof Error ? err.message : 'Unable to reach OmniRun backend.'
       );
     }
-  }, []);
+  }, [canAccessWorkspace]);
 
   useEffect(() => {
+    if (!canAccessWorkspace) return;
     const initialTimer = setTimeout(() => {
       void fetchTelemetry();
       void fetchToolsRegistry();
@@ -170,12 +249,12 @@ export function OmniRunDashboard() {
       clearTimeout(initialTimer);
       clearInterval(interval);
     };
-  }, [fetchTelemetry, fetchToolsRegistry]);
+  }, [canAccessWorkspace, fetchTelemetry, fetchToolsRegistry]);
 
   const handleDownloadModel = async (id: string) => {
     const quickPoll = setTimeout(() => void fetchTelemetry(), 250);
     try {
-      const res = await fetch(`/api/models/${encodeURIComponent(id)}/download`, {
+      const res = await authFetch(`/api/models/${encodeURIComponent(id)}/download`, {
         method: 'POST',
       });
       const data = (await res.json()) as { error?: string };
@@ -189,7 +268,7 @@ export function OmniRunDashboard() {
   };
 
   const handleCancelDownload = async (id: string) => {
-    const res = await fetch(`/api/models/${encodeURIComponent(id)}/download/cancel`, {
+    const res = await authFetch(`/api/models/${encodeURIComponent(id)}/download/cancel`, {
       method: 'POST',
     });
     const data = (await res.json()) as { error?: string };
@@ -200,7 +279,7 @@ export function OmniRunDashboard() {
   };
 
   const handleDeleteCache = async (id: string) => {
-    const res = await fetch(`/api/models/${encodeURIComponent(id)}/cache`, {
+    const res = await authFetch(`/api/models/${encodeURIComponent(id)}/cache`, {
       method: 'DELETE',
     });
     const data = (await res.json()) as { error?: string };
@@ -213,7 +292,7 @@ export function OmniRunDashboard() {
   const handleLoadModel = async (id: string) => {
     const quickPoll = setTimeout(() => void fetchTelemetry(), 250);
     try {
-      const res = await fetch(`/api/models/${encodeURIComponent(id)}/load`, {
+      const res = await authFetch(`/api/models/${encodeURIComponent(id)}/load`, {
         method: 'POST',
       });
       const data = (await res.json()) as { error?: string };
@@ -227,7 +306,7 @@ export function OmniRunDashboard() {
   };
 
   const handleUnloadModel = async (id: string) => {
-    const res = await fetch(`/api/models/${encodeURIComponent(id)}/unload`, {
+    const res = await authFetch(`/api/models/${encodeURIComponent(id)}/unload`, {
       method: 'POST',
     });
     const data = (await res.json()) as { error?: string };
@@ -238,12 +317,37 @@ export function OmniRunDashboard() {
   };
 
   const handleRescanOllama = async () => {
-    const res = await fetch('/api/models/rescan', { method: 'POST' });
+    const res = await authFetch('/api/models/rescan', { method: 'POST' });
     const data = (await res.json()) as { error?: string };
     if (!res.ok) {
       throw new Error(data.error || 'Failed to rescan Ollama models.');
     }
     await fetchTelemetry();
+  };
+
+  const handleQuantizeModel = async (params: {
+    filename: string;
+    targetFormat: QuantizeFormat;
+    registerInConfig: boolean;
+  }) => {
+    const res = await authFetch('/api/models/quantize', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    const data = (await res.json()) as {
+      outputFile?: string;
+      registeredModelId?: string | null;
+      error?: string;
+    };
+    if (!res.ok || !data.outputFile) {
+      throw new Error(data.error || 'Failed to quantize GGUF model.');
+    }
+    await fetchTelemetry();
+    return {
+      outputFile: data.outputFile,
+      registeredModelId: data.registeredModelId ?? null,
+    };
   };
 
   const runtimeMode = telemetry?.runtimeMode ?? 'cloud-sandbox';
@@ -252,6 +356,29 @@ export function OmniRunDashboard() {
     ...(telemetry?.configuredModels.map((m) => m.id) ?? []),
     ...(telemetry?.ollamaModels.map((m) => m.id) ?? []),
   ];
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-secondary)] text-xs">
+        Checking OmniRun security posture...
+      </div>
+    );
+  }
+
+  if (!canAccessWorkspace) {
+    return (
+      <AuthGate
+        setupRequired={setupRequired}
+        network={networkPosture}
+        onAuthenticated={({ user, network, policy }) => {
+          setSetupRequired(false);
+          setCurrentUser(user);
+          setNetworkPosture(network);
+          setSecurityPolicy(policy);
+        }}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] transition-colors duration-200">
@@ -266,6 +393,8 @@ export function OmniRunDashboard() {
         onToggleInspector={handleToggleInspector}
         focusMode={layout.focusMode}
         onToggleFocusMode={handleToggleFocusMode}
+        currentUser={currentUser}
+        onSignOut={() => void handleSignOut()}
       />
 
       <main className="mx-auto max-w-[1680px] px-5 py-6 sm:px-7">
@@ -349,6 +478,8 @@ export function OmniRunDashboard() {
                   configuredModels={telemetry?.configuredModels ?? []}
                   ollamaModels={telemetry?.ollamaModels ?? []}
                   storage={telemetry?.storage ?? null}
+                  llamaQuantizePath={telemetry?.llamaQuantizePath ?? null}
+                  quantizationStatus={telemetry?.quantizationStatus ?? null}
                   onBrowseHf={() => setHfBrowserOpen(true)}
                   onDownloadModel={handleDownloadModel}
                   onCancelDownload={handleCancelDownload}
@@ -356,6 +487,7 @@ export function OmniRunDashboard() {
                   onLoadModel={handleLoadModel}
                   onUnloadModel={handleUnloadModel}
                   onRescanOllama={handleRescanOllama}
+                  onQuantizeModel={handleQuantizeModel}
                 />
                 <ToolsPanel
                   registry={toolsRegistry}
@@ -366,6 +498,78 @@ export function OmniRunDashboard() {
                 <ProcessLogs runtimeMode={runtimeMode} modelIds={allLocalModelIds} />
                 <TelemetryLog entries={telemetry?.recentRequests ?? []} />
               </aside>
+            )}
+          </motion.div>
+        ) : activeTab === 'benchmark' ? (
+          <motion.div
+            key="benchmark"
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+          >
+            <BenchmarkStudio
+              runtimeMode={runtimeMode}
+              configuredModels={telemetry?.configuredModels ?? []}
+              ollamaModels={telemetry?.ollamaModels ?? []}
+              hardwareProfile={telemetry?.hardwareProfile ?? null}
+              onBenchmarkFinished={fetchTelemetry}
+            />
+          </motion.div>
+        ) : activeTab === 'train' ? (
+          <motion.div
+            key="train"
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+          >
+            <TrainStudio
+              runtimeMode={runtimeMode}
+              hardware={telemetry?.hardware ?? null}
+              hardwareProfile={telemetry?.hardwareProfile ?? null}
+              onModelTrained={fetchTelemetry}
+            />
+          </motion.div>
+        ) : activeTab === 'build' ? (
+          <motion.div
+            key="build"
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+          >
+            <BuildStudio
+              runtimeMode={runtimeMode}
+              hardwareProfile={telemetry?.hardwareProfile ?? null}
+              onModelRegistered={fetchTelemetry}
+            />
+          </motion.div>
+        ) : activeTab === 'security' ? (
+          <motion.div
+            key="security"
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+          >
+            {currentUser ? (
+              <SecurityStudio
+                currentUser={currentUser}
+                network={networkPosture}
+                policy={securityPolicy}
+                onPolicyUpdated={(nextPolicy, nextNetwork) => {
+                  setSecurityPolicy(nextPolicy);
+                  setNetworkPosture(nextNetwork);
+                }}
+              />
+            ) : (
+              <AuthGate
+                setupRequired={setupRequired}
+                network={networkPosture}
+                onAuthenticated={({ user, network, policy }) => {
+                  setSetupRequired(false);
+                  setCurrentUser(user);
+                  setNetworkPosture(network);
+                  setSecurityPolicy(policy);
+                }}
+              />
             )}
           </motion.div>
         ) : (

@@ -1,11 +1,12 @@
 import { GoogleGenAI } from '@google/genai';
 import type { GeminiTtsVoice } from '../lib/types';
+import { securityManager } from './securityManager';
 
 let cachedAudioAi: GoogleGenAI | null = null;
 let cachedKey = '';
 
 function getAudioGeminiClient(): GoogleGenAI | null {
-  const key = process.env.GEMINI_API_KEY?.trim() || '';
+  const key = securityManager.resolveServerSecret('GEMINI_API_KEY') || '';
   if (!key) return null;
   if (!cachedAudioAi || cachedKey !== key) {
     // Audio transcription and TTS require v1beta on @google/genai

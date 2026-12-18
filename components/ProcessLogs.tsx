@@ -2,6 +2,7 @@
 
 import { ChevronDown, ChevronUp, Pause, Play, Terminal, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { authFetch } from '@/lib/authClient';
 import type { ProcessLogEntry, RuntimeMode } from '@/lib/types';
 
 interface ProcessLogsProps {
@@ -34,7 +35,7 @@ export function ProcessLogs({ runtimeMode, modelIds }: ProcessLogsProps) {
 
     let active = true;
     const load = () => {
-      fetch(`/api/logs?modelId=${encodeURIComponent(filterModel)}`, {
+      authFetch(`/api/logs?modelId=${encodeURIComponent(filterModel)}`, {
         cache: 'no-store',
       })
         .then((res) => (res.ok ? res.json() : null))
@@ -66,7 +67,7 @@ export function ProcessLogs({ runtimeMode, modelIds }: ProcessLogsProps) {
 
   const handleClear = async () => {
     try {
-      await fetch('/api/logs', { method: 'DELETE' });
+      await authFetch('/api/logs', { method: 'DELETE' });
       setLogs([]);
     } catch {
       // ignore

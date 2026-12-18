@@ -3,6 +3,7 @@
 import { dump as yamlDump, load as yamlLoad } from 'js-yaml';
 import { AlertCircle, Check, Plus, RotateCcw, Save, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { authFetch } from '@/lib/authClient';
 import type { OmniRunConfig, RoutingMode } from '@/lib/types';
 
 interface YamlConfigEditorProps {
@@ -50,7 +51,7 @@ export function YamlConfigEditor({
 
   useEffect(() => {
     let active = true;
-    fetch('/api/config')
+    authFetch('/api/config')
       .then(async (res) => {
         const data = (await res.json()) as {
           config: OmniRunConfig;
@@ -168,7 +169,7 @@ export function YamlConfigEditor({
     setSaving(true);
     setSaveError(null);
     try {
-      const res = await fetch('/api/config', {
+      const res = await authFetch('/api/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ yaml: yamlText }),

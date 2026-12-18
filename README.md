@@ -178,11 +178,18 @@ Per-model options include `n_gpu_layers`, `ctx_size`, `system_prompt`, `mmproj_f
 | `LLAMA_SERVER_BIN` | Full path to the llama.cpp `llama-server` executable |
 | `OLLAMA_MODELS` | Custom root for Ollama `manifests/` and `blobs/` |
 | `GEMINI_API_KEY` | Enables Gemini cloud inference and voice features |
+| `HOST` | Bind interface; defaults to `127.0.0.1` on local workstations (`0.0.0.0` in managed containers) |
 | `PORT` | HTTP port; defaults to `3000` |
 | `NODE_ENV` | Set to `production` when using `npm start` |
 | `HOME_ASSISTANT_URL` | Optional Home Assistant base URL |
-| `HOME_ASSISTANT_TOKEN` | Optional server-side Home Assistant token |
+| `HOME_ASSISTANT_TOKEN` | Optional server-side Home Assistant token (or store in Encrypted Secrets Vault) |
 | `PLAYWRIGHT_CHROMIUM_PATH` | Optional browser executable for the Playwright tool |
+| `OMNIRUN_ADMIN_USERNAME` | Optional username for env-configured admin (defaults to `admin`) |
+| `OMNIRUN_ADMIN_PASSWORD` | Optional preconfigured admin password (overrides first-run interactive setup) |
+| `OMNIRUN_SESSION_SECRET` | Optional HMAC signing key for Bearer session tokens |
+| `OMNIRUN_MASTER_KEY` | Optional master passphrase for AES-256-GCM encrypted secrets vault |
+| `OMNIRUN_CORS_ORIGINS` | Optional comma-separated list of exact allowed CORS origins (wildcard `*` rejected) |
+| `OMNIRUN_REQUIRE_AUTH` | Set to `false` only to allow unauthenticated `127.0.0.1` loopback access (always enforced on LAN) |
 
 The `.env.example` file documents the available values, but OmniRun does not read `.env` automatically. Export variables or configure them in your launcher/platform.
 
@@ -197,22 +204,24 @@ The `.env.example` file documents the available values, but OmniRun does not rea
 
 ## Network and security
 
-OmniRun listens on `0.0.0.0`, so it may be reachable from other devices on your network. Treat the dashboard and `/v1` API as trusted local services:
+OmniRun binds to `127.0.0.1` by default on local workstations and requires authentication before exposing control-plane or `/v1` network services:
 
-- Keep the host behind a firewall when only local access is needed.
-- Do not expose the API directly to the public internet.
-- Use a reverse proxy and access controls before remote exposure.
-- Keep API keys and Home Assistant tokens server-side.
+- **Authentication & RBAC:** Claim the initial administrator account on first launch (or set `OMNIRUN_ADMIN_PASSWORD`). Passwords are salted and hashed with `scrypt`, sessions use in-memory HMAC-SHA256 Bearer tokens, and users can be assigned `admin`, `operator`, `member`, or `viewer` roles.
+- **Scoped API keys:** Issue `sk-omnirun-*` keys (SHA-256 hashed at rest) restricted by scope (`inference`, `tools`, `models`, `benchmark`, `train`, `build`, `admin`), expiration, and optional rate/quota overrides.
+- **Per-user permissions & isolated tenancy:** Restrict each account's `allowedModels` and `allowedTools` (with wildcard matching), enforce sliding-window RPM limits, per-request token caps, and daily UTC token quotas (HTTP `429` + `Retry-After`), and isolate chat history under `~/.omnirun/tenants/<userId>/`.
+- **CORS, CSRF & encrypted secrets:** Wildcard CORS is disabled; only same-origin and explicitly allowlisted origins are accepted. Server secrets (such as `GEMINI_API_KEY` or `HOME_ASSISTANT_TOKEN`) can be encrypted at rest with AES-256-GCM in `~/.omnirun/security/secrets.enc.json` (`0600`), and all security/inference actions are appended to `~/.omnirun/security/audit.jsonl`.
+- **Public exposure:** Do not expose OmniRun directly to the public internet without TLS termination via a reverse proxy.
 
 ## Project structure
 
-- `server.ts` — Express entry point and Next.js integration
+- `server.ts` — Express entry point, security middleware, and Next.js integration
+- `server/securityManager.ts` — Auth (`scrypt`/Bearer/API keys), RBAC, AES-256-GCM vault, tenant isolation, quotas, and audit logs
 - `server/llamaManager.ts` — llama-server process lifecycle and model downloads
 - `server/ollamaScanner.ts` — zero-daemon Ollama model discovery
-- `server/router.ts` — local/cloud routing and OpenAI-compatible routes
+- `server/router.ts` — local/cloud routing, per-user permissions, rate limits, and OpenAI-compatible `/v1` routes
 - `server/telemetry.ts` — system hardware telemetry
 - `server/voice.ts` and `lib/voice.ts` — server and browser voice handling
 - `server/config.ts` — `omnirun.yaml` loading and validation
 - `server/tools.ts` — dashboard tool integrations
-- `components/` — chat, dashboard, model, and configuration UI
+- `components/` — chat, dashboard, model, benchmark, training, build, security, and configuration UI
 - `app/` — Next.js pages and routes

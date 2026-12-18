@@ -17,6 +17,7 @@ import type {
   ToolsRegistryPayload,
 } from '../lib/types';
 import { getConfig, getDefaultToolsConfig } from './config';
+import { securityManager } from './securityManager';
 
 const MAX_RESPONSE_BYTES = 1_500_000;
 const DEFAULT_FETCH_TIMEOUT_MS = 12_000;
@@ -352,7 +353,7 @@ function getHomeAssistantSettings(): {
     process.env.HOME_ASSISTANT_URL?.trim() ||
     null;
   const tokenEnv = toolsCfg.home_assistant.token_env || 'HOME_ASSISTANT_TOKEN';
-  const token = process.env[tokenEnv]?.trim() || null;
+  const token = securityManager.resolveServerSecret(tokenEnv);
   return {
     configured: Boolean(baseUrl && token),
     baseUrl,

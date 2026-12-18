@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import { Plus_Jakarta_Sans, JetBrains_Mono } from 'next/font/google';
+import { ChunkRecoveryListener } from '@/components/ChunkRecoveryListener';
 import './globals.css';
 
 const plusJakartaSans = Plus_Jakarta_Sans({
@@ -46,6 +47,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         className="min-h-screen bg-[var(--bg-canvas)] font-sans text-[var(--text-primary)] antialiased transition-colors duration-200 selection:bg-[var(--accent-soft)] selection:text-[var(--text-primary)]"
         suppressHydrationWarning
       >
+        <ChunkRecoveryListener />
         {children}
       </body>
     </html>
