@@ -10,7 +10,9 @@ import type {
   TelemetryPayload,
 } from '../lib/types';
 import { getConfig } from './config';
+import { detectHardwareMatrix } from './hardwareMatrix';
 import { llamaManager } from './llamaManager';
+import { observability } from './observability';
 
 const execFileAsync = promisify(execFile);
 const MAX_TELEMETRY_ENTRIES = 50;
@@ -238,6 +240,9 @@ export function recordTelemetry(entry: TelemetryEntry): void {
   if (metricsBuffer.length > MAX_TELEMETRY_ENTRIES) {
     metricsBuffer.splice(0, metricsBuffer.length - MAX_TELEMETRY_ENTRIES);
   }
+  if (entry.status === 'ok') {
+    observability.recordInference(entry.promptTokens + entry.completionTokens);
+  }
 }
 
 export function getRecentTelemetry(): TelemetryEntry[] {
@@ -245,10 +250,19 @@ export function getRecentTelemetry(): TelemetryEntry[] {
 }
 
 export async function buildTelemetryPayload(cloudAvailable: boolean): Promise<TelemetryPayload> {
-  const hardware = await getHardwareTelemetry();
+  const [hardware, hardwareMatrix] = await Promise.all([
+    getHardwareTelemetry(),
+    detectHardwareMatrix(),
+  ]);
   const hardwareProfile = computeHardwareProfile(hardware);
   cachedStartupProfile = hardwareProfile;
   const config = getConfig();
+
+  observability.evaluateHealthAlerts({
+    vramUsedMB: hardware.gpu.memoryUsedMB,
+    vramTotalMB: hardware.gpu.memoryTotalMB,
+    freeDiskGB: hardware.disk?.freeGB ?? 0,
+  });
 
   return {
     runtimeMode: llamaManager.runtimeMode,
@@ -264,6 +278,10 @@ export async function buildTelemetryPayload(cloudAvailable: boolean): Promise<Te
     },
     hardware,
     hardwareProfile,
+    hardwareMatrix,
+    scheduler: llamaManager.getSchedulerState(),
+    llamaVersion: llamaManager.getLlamaVersion(),
+    activeAlertCount: observability.getUnacknowledgedAlertCount(),
     storage: llamaManager.getStorageBreakdown(),
     quantizationStatus: llamaManager.getQuantizationStatus(),
     activeModels: llamaManager.getActiveProcesses(),

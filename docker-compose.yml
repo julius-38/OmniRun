@@ -1,0 +1,60 @@
+services:
+  omnirun:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: omnirun:latest
+    container_name: omnirun
+    restart: unless-stopped
+    # Bind safely to localhost by default; put behind TLS reverse proxy for LAN/WAN exposure
+    ports:
+      - "${OMNIRUN_BIND_IP:-127.0.0.1}:${PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      HOST: "0.0.0.0"
+      PORT: "3000"
+      OMNIRUN_LOG_FORMAT: "${OMNIRUN_LOG_FORMAT:-json}"
+      OMNIRUN_MASTER_KEY: "${OMNIRUN_MASTER_KEY:-}"
+      OMNIRUN_ADMIN_PASSWORD: "${OMNIRUN_ADMIN_PASSWORD:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      OMNIRUN_METRICS_PUBLIC: "${OMNIRUN_METRICS_PUBLIC:-false}"
+      OMNIRUN_ALERT_WEBHOOK_URL: "${OMNIRUN_ALERT_WEBHOOK_URL:-}"
+      OMNIRUN_UPDATE_MANIFEST_URL: "${OMNIRUN_UPDATE_MANIFEST_URL:-}"
+      OMNIRUN_RELEASE_PUBKEY: "${OMNIRUN_RELEASE_PUBKEY:-}"
+    volumes:
+      - omnirun_data:/home/omnirun/.omnirun
+      - ./omnirun.yaml:/app/omnirun.yaml
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+    stop_grace_period: 20s
+
+  # Optional NVIDIA GPU accelerated profile: docker compose --profile gpu-nvidia up -d
+  omnirun-nvidia:
+    extends:
+      service: omnirun
+    container_name: omnirun-nvidia
+    profiles: ["gpu-nvidia"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  # Optional AMD ROCm GPU profile: docker compose --profile gpu-amd up -d
+  omnirun-amd:
+    extends:
+      service: omnirun
+    container_name: omnirun-amd
+    profiles: ["gpu-amd"]
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+
+volumes:
+  omnirun_data:

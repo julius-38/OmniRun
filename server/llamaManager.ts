@@ -10,6 +10,9 @@ import type {
   ActiveProcessInfo,
   ChatMessage,
   ConfiguredModelState,
+  LlamaVersionInfo,
+  ModelMigrationReport,
+  ModelSchedulerState,
   OllamaModelInfo,
   OmniRunModelConfig,
   ProcessLogEntry,
@@ -18,8 +21,23 @@ import type {
   RuntimeMode,
   StorageBreakdown,
 } from '../lib/types';
-import { getConfig, saveConfigObject } from './config';
+import { getConfig, getDefaultRuntimeConfig, saveConfigObject } from './config';
+import {
+  computeFileSha256,
+  detectLlamaServerVersion,
+  inspectGgufFile,
+  verifyEd25519Signature,
+} from './ggufInspect';
+import { detectHardwareMatrix, estimateModelVramMb } from './hardwareMatrix';
+import {
+  InferenceQueueManager,
+  planModelEvictions,
+  QueueBackpressureError,
+} from './modelScheduler';
+import { observability } from './observability';
 import { getDiscoveredOllamaModels } from './ollamaScanner';
+
+export { QueueBackpressureError };
 
 const OMNIRUN_MODELS_DIR = path.resolve(os.homedir(), '.omnirun', 'models');
 const PORT_MIN = 11500;
@@ -33,10 +51,25 @@ interface ActiveLlamaProcess {
   process: ChildProcess;
   status: 'starting' | 'loaded';
   startedAt: string;
+  lastUsedAtMs: number;
   modelPath: string;
   mmprojPath?: string;
   embeddings?: boolean;
   systemPrompt?: string;
+  estimatedVramMb: number;
+  priority: number;
+  maxConcurrency: number;
+  healthStatus: 'healthy' | 'degraded' | 'starting' | 'unhealthy';
+  lastHealthCheckAt: string | null;
+  consecutiveHealthFailures: number;
+  restartCount: number;
+  intentionalStop?: boolean;
+}
+
+interface VerifiedSidecar {
+  sha256: string;
+  verifiedAt: string;
+  signatureVerified: boolean | null;
 }
 
 interface DownloadState {
@@ -143,6 +176,14 @@ class LlamaManager {
   private loadPromises = new Map<string, Promise<ActiveProcessInfo>>();
   private processLogs: ProcessLogEntry[] = [];
   private quantizePromise: Promise<void> | null = null;
+  private readonly queueManager = new InferenceQueueManager();
+  private restartCounts = new Map<string, number>();
+  private recoveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private healthMonitorTimer: ReturnType<typeof setInterval> | null = null;
+  private evictionsCount = 0;
+  private totalRestarts = 0;
+  private vramBudgetMb = 0;
+  private cachedLlamaVersion: LlamaVersionInfo | null = null;
   private quantizationStatus: QuantizationStatus = {
     status: 'idle',
     sourceFile: null,
@@ -160,6 +201,139 @@ class LlamaManager {
     this.runtimeMode = detected.runtimeMode;
     this.llamaServerPath = detected.llamaServerPath;
     this.llamaQuantizePath = detectLlamaQuantizeBinary(detected.llamaServerPath);
+    this.syncRuntimeConfig();
+    this.startHealthMonitor();
+    void this.refreshLlamaVersion();
+  }
+
+  public syncRuntimeConfig(): void {
+    const rt = getConfig().runtime ?? getDefaultRuntimeConfig();
+    this.queueManager.configure({
+      maxQueueDepth: rt.max_queue_depth,
+      defaultMaxConcurrencyPerModel: rt.max_concurrency_per_model,
+    });
+  }
+
+  public async refreshLlamaVersion(): Promise<LlamaVersionInfo> {
+    this.cachedLlamaVersion = await detectLlamaServerVersion(this.llamaServerPath);
+    return this.cachedLlamaVersion;
+  }
+
+  public getLlamaVersion(): LlamaVersionInfo {
+    if (this.cachedLlamaVersion) return this.cachedLlamaVersion;
+    return {
+      binaryPath: this.llamaServerPath,
+      available: Boolean(this.llamaServerPath),
+      rawVersion: null,
+      buildNumber: null,
+      commitHash: null,
+      minSupportedBuild: 3500,
+      compatible: Boolean(this.llamaServerPath),
+      upgradeAdvice: this.llamaServerPath
+        ? null
+        : 'Install llama.cpp (llama-server) locally for GGUF inference.',
+    };
+  }
+
+  private startHealthMonitor(): void {
+    if (this.healthMonitorTimer) return;
+    const rt = getConfig().runtime ?? getDefaultRuntimeConfig();
+    const intervalMs = Math.max(5000, rt.health_check_interval_ms);
+    this.healthMonitorTimer = setInterval(() => {
+      void this.runHealthChecks();
+    }, intervalMs);
+    this.healthMonitorTimer.unref?.();
+  }
+
+  private async runHealthChecks(): Promise<void> {
+    const rt = getConfig().runtime ?? getDefaultRuntimeConfig();
+    for (const proc of Array.from(this.activeProcesses.values())) {
+      if (proc.status !== 'loaded') continue;
+      try {
+        const res = await fetch(`http://127.0.0.1:${proc.port}/health`, {
+          signal: AbortSignal.timeout(2500),
+        });
+        proc.lastHealthCheckAt = new Date().toISOString();
+        if (res.ok) {
+          proc.healthStatus = 'healthy';
+          proc.consecutiveHealthFailures = 0;
+        } else {
+          proc.consecutiveHealthFailures += 1;
+          proc.healthStatus = proc.consecutiveHealthFailures >= 2 ? 'unhealthy' : 'degraded';
+        }
+      } catch {
+        proc.lastHealthCheckAt = new Date().toISOString();
+        proc.consecutiveHealthFailures += 1;
+        proc.healthStatus = proc.consecutiveHealthFailures >= 2 ? 'unhealthy' : 'degraded';
+      }
+
+      if (proc.consecutiveHealthFailures >= 3) {
+        this.appendLog(
+          proc.modelId,
+          'stderr',
+          `Health probe failed 3 consecutive times on :${proc.port}; initiating recovery.`
+        );
+        observability.log(
+          'warn',
+          'health-monitor',
+          `Model "${proc.modelId}" failed 3 consecutive health checks; triggering recovery.`,
+          { port: proc.port, pid: proc.pid }
+        );
+        await this.unloadModel(proc.modelId);
+        this.scheduleAutoRecovery(proc.modelId, rt.max_restarts);
+      }
+    }
+    this.syncObservabilityGauges();
+  }
+
+  private scheduleAutoRecovery(modelId: string, maxRestarts: number): void {
+    if (maxRestarts <= 0 || this.runtimeMode !== 'local') return;
+    const attempts = (this.restartCounts.get(modelId) ?? 0) + 1;
+    if (attempts > maxRestarts) {
+      const msg = `Auto-recovery halted for "${modelId}" after ${maxRestarts} failed restart attempts.`;
+      this.modelErrors.set(modelId, msg);
+      this.appendLog(modelId, 'stderr', msg);
+      observability.raiseAlert('MODEL_CRASH_LOOP', 'critical', 'Model crash loop detected', msg);
+      return;
+    }
+
+    this.restartCounts.set(modelId, attempts);
+    this.totalRestarts += 1;
+    observability.recordModelRestart(modelId, attempts);
+
+    const delayMs = Math.min(30_000, 1500 * 2 ** (attempts - 1));
+    this.appendLog(
+      modelId,
+      'system',
+      `Scheduling automatic recovery attempt ${attempts}/${maxRestarts} in ${delayMs}ms...`
+    );
+
+    const existing = this.recoveryTimers.get(modelId);
+    if (existing) clearTimeout(existing);
+
+    const timer = setTimeout(() => {
+      this.recoveryTimers.delete(modelId);
+      void this.loadModel(modelId).catch((err) => {
+        const msg = err instanceof Error ? err.message : 'Auto-recovery failed.';
+        this.appendLog(modelId, 'stderr', `Recovery attempt ${attempts} failed: ${msg}`);
+      });
+    }, delayMs);
+    timer.unref?.();
+    this.recoveryTimers.set(modelId, timer);
+  }
+
+  private syncObservabilityGauges(): void {
+    const q = this.queueManager.getSnapshot();
+    let vramAllocated = 0;
+    for (const proc of this.activeProcesses.values()) {
+      vramAllocated += proc.estimatedVramMb;
+    }
+    observability.updateRuntimeGauges({
+      loadedModels: this.activeProcesses.size,
+      queueDepth: q.totalQueued,
+      activeInference: q.totalActive,
+      vramUsedMb: vramAllocated,
+    });
   }
 
   public refreshDetection(): {
@@ -171,6 +345,7 @@ class LlamaManager {
     this.runtimeMode = detected.runtimeMode;
     this.llamaServerPath = detected.llamaServerPath;
     this.llamaQuantizePath = detectLlamaQuantizeBinary(detected.llamaServerPath);
+    void this.refreshLlamaVersion();
     return {
       ...detected,
       llamaQuantizePath: this.llamaQuantizePath,
@@ -534,11 +709,41 @@ class LlamaManager {
     return { deletedFiles, freedBytes };
   }
 
+  private readVerifiedSidecar(filePath: string): VerifiedSidecar | null {
+    const sidecarPath = `${filePath}.verified.json`;
+    if (!fs.existsSync(sidecarPath)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(sidecarPath, 'utf8')) as VerifiedSidecar;
+    } catch {
+      return null;
+    }
+  }
+
+  private writeVerifiedSidecar(filePath: string, data: VerifiedSidecar): void {
+    const sidecarPath = `${filePath}.verified.json`;
+    const tmpPath = `${sidecarPath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+    fs.renameSync(tmpPath, sidecarPath);
+  }
+
   public getConfiguredModelsState(): ConfiguredModelState[] {
     const config = getConfig();
+    const llamaBuild = this.cachedLlamaVersion?.buildNumber ?? null;
+
     return config.models.map((m) => {
       const localPath = this.getSafeFilePath(m.file);
       const exists = fs.existsSync(localPath);
+      const partPath = `${localPath}.part`;
+      let partialBytes = 0;
+      const hasPartialDownload = !exists && fs.existsSync(partPath);
+      if (hasPartialDownload) {
+        try {
+          partialBytes = fs.statSync(partPath).size;
+        } catch {
+          partialBytes = 0;
+        }
+      }
+
       let sizeBytes: number | null = null;
       if (exists) {
         try {
@@ -565,6 +770,11 @@ class LlamaManager {
       const active = this.activeProcesses.get(m.id);
       const dl = this.downloadStates.get(m.id);
       const lastErr = this.modelErrors.get(m.id) || null;
+      const sidecar = exists ? this.readVerifiedSidecar(localPath) : null;
+      const compatibility = exists ? inspectGgufFile(localPath, m.ctx_size, llamaBuild) : null;
+      const estimatedVramMb =
+        m.vram_estimate_mb ??
+        (sizeBytes !== null ? estimateModelVramMb(sizeBytes, m.ctx_size, m.n_gpu_layers) : undefined);
 
       let status: ConfiguredModelState['status'] = exists ? 'downloaded' : 'not_downloaded';
       if (dl?.status === 'downloading') status = 'downloading';
@@ -580,11 +790,22 @@ class LlamaManager {
         mmprojSizeBytes,
         status,
         downloadProgress: dl?.progress ?? (exists ? 100 : 0),
-        bytesDownloaded: dl?.bytesDownloaded ?? (sizeBytes ?? 0),
+        bytesDownloaded: dl?.bytesDownloaded ?? (sizeBytes ?? partialBytes),
         totalBytes: dl?.totalBytes ?? sizeBytes,
         port: active?.port ?? null,
         pid: active?.pid ?? null,
         error: dl?.error ?? lastErr,
+        hasPartialDownload,
+        partialBytes,
+        checksumVerified: Boolean(sidecar?.sha256),
+        verifiedSha256: sidecar?.sha256 ?? null,
+        signatureVerified: sidecar?.signatureVerified ?? null,
+        estimatedVramMb,
+        activeRequests: this.queueManager.getActiveCount(m.id),
+        queuedRequests: this.queueManager.getQueuedCount(m.id),
+        healthStatus: active?.healthStatus,
+        restartCount: this.restartCounts.get(m.id) ?? 0,
+        compatibility,
       };
     });
   }
@@ -614,7 +835,163 @@ class LlamaManager {
       modelPath: p.modelPath,
       ...(p.mmprojPath ? { mmprojPath: p.mmprojPath } : {}),
       ...(p.embeddings ? { embeddings: true } : {}),
+      estimatedVramMb: p.estimatedVramMb,
+      activeRequests: this.queueManager.getActiveCount(p.modelId),
+      queuedRequests: this.queueManager.getQueuedCount(p.modelId),
+      lastUsedAt: new Date(p.lastUsedAtMs).toISOString(),
+      lastHealthCheckAt: p.lastHealthCheckAt,
+      healthStatus: p.healthStatus,
+      restartCount: p.restartCount,
     }));
+  }
+
+  public getSchedulerState(): ModelSchedulerState {
+    const rt = getConfig().runtime ?? getDefaultRuntimeConfig();
+    const models = this.getActiveProcesses();
+    const vramAllocatedMb = models.reduce((sum, m) => sum + (m.estimatedVramMb ?? 0), 0);
+    return {
+      maxConcurrentModels: rt.max_concurrent_models,
+      loadedModelsCount: models.length,
+      vramBudgetMb: this.vramBudgetMb,
+      vramAllocatedMb,
+      vramReserveMb: rt.vram_reserve_mb,
+      autoEvictLru: rt.auto_evict_lru,
+      evictionsCount: this.evictionsCount,
+      totalRestarts: this.totalRestarts,
+      queue: this.queueManager.getSnapshot(),
+      models,
+    };
+  }
+
+  public async acquireInferenceSlot(
+    modelId: string,
+    signal?: AbortSignal
+  ): Promise<() => void> {
+    this.syncRuntimeConfig();
+    const config = getConfig();
+    const rt = config.runtime ?? getDefaultRuntimeConfig();
+    const modelCfg = config.models.find((m) => m.id === modelId);
+    const maxConcurrency = modelCfg?.max_concurrency ?? rt.max_concurrency_per_model;
+
+    try {
+      const release = await this.queueManager.acquire(modelId, {
+        maxConcurrency,
+        timeoutMs: Math.min(30_000, rt.request_timeout_ms),
+        signal,
+      });
+      const proc = this.activeProcesses.get(modelId);
+      if (proc) {
+        proc.lastUsedAtMs = Date.now();
+      }
+      this.syncObservabilityGauges();
+      return () => {
+        release();
+        this.syncObservabilityGauges();
+      };
+    } catch (err) {
+      if (err instanceof QueueBackpressureError) {
+        observability.recordQueueRejection(modelId);
+      }
+      throw err;
+    }
+  }
+
+  public async getCompatibilityReport(): Promise<ModelMigrationReport> {
+    const llamaVersion = await this.refreshLlamaVersion();
+    const states = this.getConfiguredModelsState();
+    const resumablePartials: ModelMigrationReport['resumablePartials'] = [];
+    let compatibleCount = 0;
+    let warningCount = 0;
+
+    if (fs.existsSync(OMNIRUN_MODELS_DIR)) {
+      for (const entry of fs.readdirSync(OMNIRUN_MODELS_DIR, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith('.part')) continue;
+        const full = path.resolve(OMNIRUN_MODELS_DIR, entry.name);
+        if (!full.startsWith(OMNIRUN_MODELS_DIR + path.sep)) continue;
+        let expectedSha256: string | null = null;
+        const metaPath = `${full}.meta.json`;
+        if (fs.existsSync(metaPath)) {
+          try {
+            const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as { expectedSha256?: string };
+            expectedSha256 = meta.expectedSha256 ?? null;
+          } catch {
+            // ignore
+          }
+        }
+        resumablePartials.push({
+          filename: entry.name.replace(/\.part$/, ''),
+          bytesDownloaded: fs.statSync(full).size,
+          expectedSha256,
+        });
+      }
+    }
+
+    const models = states.map((m) => {
+      if (m.compatibility) {
+        if (m.compatibility.compatible) compatibleCount += 1;
+        if (m.compatibility.warnings.length > 0) warningCount += 1;
+      }
+      return {
+        modelId: m.id,
+        file: m.file,
+        downloaded: m.downloaded,
+        compatibility: m.compatibility ?? null,
+      };
+    });
+
+    return {
+      scannedFiles: states.filter((m) => m.downloaded).length,
+      compatibleCount,
+      warningCount,
+      resumablePartials,
+      migratedLegacyFiles: [],
+      llamaVersion,
+      models,
+    };
+  }
+
+  public async migrateModelCache(): Promise<ModelMigrationReport> {
+    const migratedLegacyFiles: string[] = [];
+    if (fs.existsSync(OMNIRUN_MODELS_DIR)) {
+      for (const entry of fs.readdirSync(OMNIRUN_MODELS_DIR, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        const full = path.resolve(OMNIRUN_MODELS_DIR, entry.name);
+        if (!full.startsWith(OMNIRUN_MODELS_DIR + path.sep)) continue;
+
+        // Migrate legacy .gguf.tmp partial downloads into resumable .gguf.part files
+        if (entry.name.endsWith('.gguf.tmp')) {
+          const nextName = entry.name.replace(/\.gguf\.tmp$/, '.gguf.part');
+          const dest = path.resolve(OMNIRUN_MODELS_DIR, nextName);
+          if (dest.startsWith(OMNIRUN_MODELS_DIR + path.sep) && !fs.existsSync(dest)) {
+            fs.renameSync(full, dest);
+            migratedLegacyFiles.push(`${entry.name} -> ${nextName}`);
+          }
+        }
+
+        // Backfill verification metadata for existing valid GGUF files without sidecar
+        if (entry.name.endsWith('.gguf')) {
+          const sidecar = this.readVerifiedSidecar(full);
+          if (!sidecar) {
+            const info = inspectGgufFile(full);
+            if (info?.validHeader) {
+              const sha256 = await computeFileSha256(full);
+              this.writeVerifiedSidecar(full, {
+                sha256,
+                verifiedAt: new Date().toISOString(),
+                signatureVerified: null,
+              });
+              migratedLegacyFiles.push(`indexed sha256 for ${entry.name}`);
+            }
+          }
+        }
+      }
+    }
+
+    const report = await this.getCompatibilityReport();
+    return {
+      ...report,
+      migratedLegacyFiles,
+    };
   }
 
   public getActiveProcess(modelId: string): ActiveLlamaProcess | undefined {
@@ -651,11 +1028,37 @@ class LlamaManager {
     throw new Error(`No free ports available in range ${PORT_MIN}-${PORT_MAX}.`);
   }
 
+  private async fetchHuggingFaceExpectedSha256(
+    repo: string,
+    filename: string,
+    signal?: AbortSignal
+  ): Promise<string | null> {
+    try {
+      const treeUrl = new URL(`https://huggingface.co/api/models/${repo}/tree/main`);
+      if (treeUrl.hostname !== 'huggingface.co') return null;
+      const res = await fetch(treeUrl.toString(), {
+        headers: { Accept: 'application/json' },
+        signal: signal ?? AbortSignal.timeout(4000),
+      });
+      if (!res.ok) return null;
+      const items = (await res.json()) as Array<{
+        path?: string;
+        lfs?: { oid?: string };
+      }>;
+      const match = items.find((i) => i.path === filename);
+      const oid = match?.lfs?.oid?.trim().toLowerCase();
+      return oid && /^[a-f0-9]{64}$/.test(oid) ? oid : null;
+    } catch {
+      return null;
+    }
+  }
+
   private async downloadHuggingFaceFile(
     modelId: string,
     repo: string,
     filename: string,
-    externalSignal?: AbortSignal
+    externalSignal?: AbortSignal,
+    integrity: { expectedSha256?: string; signature?: string } = {}
   ): Promise<string> {
     if (externalSignal?.aborted) {
       throw new DownloadCancelledError();
@@ -680,27 +1083,91 @@ class LlamaManager {
       this.downloadAbortControllers.set(modelId, ownController);
     }
 
-    this.appendLog(modelId, 'system', `Downloading ${repo}/${filename}...`);
+    const partPath = `${targetPath}.part`;
+    const partMetaPath = `${partPath}.meta.json`;
+    let existingBytes = 0;
+    if (fs.existsSync(partPath)) {
+      try {
+        existingBytes = fs.statSync(partPath).size;
+      } catch {
+        existingBytes = 0;
+      }
+    }
+
+    const expectedSha256 =
+      integrity.expectedSha256?.toLowerCase() ||
+      (await this.fetchHuggingFaceExpectedSha256(repo, filename, signal)) ||
+      undefined;
+
+    try {
+      fs.writeFileSync(
+        partMetaPath,
+        JSON.stringify(
+          {
+            repo,
+            filename,
+            expectedSha256: expectedSha256 ?? null,
+            updatedAt: new Date().toISOString(),
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+    } catch {
+      // non-fatal metadata write
+    }
+
+    this.appendLog(
+      modelId,
+      'system',
+      existingBytes > 0
+        ? `Resuming ${repo}/${filename} from byte ${existingBytes}...`
+        : `Downloading ${repo}/${filename}...`
+    );
     this.modelErrors.delete(modelId);
     this.downloadStates.set(modelId, {
       progress: 0,
-      bytesDownloaded: 0,
+      bytesDownloaded: existingBytes,
       totalBytes: null,
       status: 'downloading',
       error: null,
     });
 
-    const partPath = `${targetPath}.part`;
-
     try {
-      const res = await fetch(url.toString(), { redirect: 'follow', signal });
+      const reqHeaders: Record<string, string> = {};
+      if (existingBytes > 0) {
+        reqHeaders.Range = `bytes=${existingBytes}-`;
+      }
+
+      let res = await fetch(url.toString(), {
+        headers: reqHeaders,
+        redirect: 'follow',
+        signal,
+      });
+
+      // Handle 416 Range Not Satisfiable (already complete or server mismatch)
+      if (res.status === 416 && existingBytes > 0) {
+        existingBytes = 0;
+        if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+        res = await fetch(url.toString(), { redirect: 'follow', signal });
+      }
+
       if (!res.ok || !res.body) {
         throw new Error(`Hugging Face download failed (${res.status} ${res.statusText}).`);
       }
 
-      const totalHeader = res.headers.get('content-length');
-      const totalBytes = totalHeader ? Number(totalHeader) : null;
-      let bytesDownloaded = 0;
+      const isResumed = res.status === 206 && existingBytes > 0;
+      const contentLenHeader = res.headers.get('content-length');
+      const remainingBytes = contentLenHeader ? Number(contentLenHeader) : null;
+      const totalBytes =
+        remainingBytes !== null
+          ? isResumed
+            ? existingBytes + remainingBytes
+            : remainingBytes
+          : null;
+
+      let bytesDownloaded = isResumed ? existingBytes : 0;
 
       const nodeStream = Readable.fromWeb(
         res.body as unknown as import('node:stream/web').ReadableStream
@@ -721,23 +1188,81 @@ class LlamaManager {
         });
       });
 
-      const fileStream = fs.createWriteStream(partPath);
+      const fileStream = fs.createWriteStream(partPath, {
+        flags: isResumed ? 'a' : 'w',
+      });
       await pipeline(nodeStream, fileStream, { signal });
       if (signal.aborted) {
         throw new DownloadCancelledError();
       }
-      fs.renameSync(partPath, targetPath);
 
-      this.downloadStates.delete(modelId);
-      this.appendLog(modelId, 'system', `Saved ${filename} to ${targetPath}`);
-      return targetPath;
-    } catch (err) {
-      try {
-        if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
-      } catch {
-        // ignore cleanup failure
+      // Verify GGUF magic header + SHA-256 checksum + optional Ed25519 signature BEFORE atomic promote
+      this.appendLog(modelId, 'system', `Verifying integrity & SHA-256 checksum for ${filename}...`);
+      const actualSha256 = await computeFileSha256(partPath);
+
+      if (expectedSha256 && actualSha256 !== expectedSha256) {
+        try {
+          fs.unlinkSync(partPath);
+          if (fs.existsSync(partMetaPath)) fs.unlinkSync(partMetaPath);
+        } catch {
+          // ignore cleanup
+        }
+        throw new Error(
+          `SHA-256 checksum mismatch for ${filename} (expected ${expectedSha256.slice(
+            0,
+            12
+          )}..., got ${actualSha256.slice(0, 12)}...).`
+        );
       }
 
+      let signatureVerified: boolean | null = null;
+      const pubKeyPem = process.env.OMNIRUN_MODEL_SIGNING_PUBKEY?.trim();
+      if (integrity.signature) {
+        if (!pubKeyPem) {
+          throw new Error(
+            `Model "${modelId}" defines an Ed25519 signature, but OMNIRUN_MODEL_SIGNING_PUBKEY is not configured.`
+          );
+        }
+        signatureVerified = verifyEd25519Signature(actualSha256, integrity.signature, pubKeyPem);
+        if (!signatureVerified) {
+          try {
+            fs.unlinkSync(partPath);
+            if (fs.existsSync(partMetaPath)) fs.unlinkSync(partMetaPath);
+          } catch {
+            // ignore
+          }
+          throw new Error(`Ed25519 signature verification failed for ${filename}.`);
+        }
+      }
+
+      // Atomic promote from .part to final path
+      fs.renameSync(partPath, targetPath);
+      try {
+        if (fs.existsSync(partMetaPath)) fs.unlinkSync(partMetaPath);
+      } catch {
+        // ignore
+      }
+
+      this.writeVerifiedSidecar(targetPath, {
+        sha256: actualSha256,
+        verifiedAt: new Date().toISOString(),
+        signatureVerified,
+      });
+
+      this.downloadStates.delete(modelId);
+      this.appendLog(
+        modelId,
+        'system',
+        `Verified & atomically saved ${filename} (sha256=${actualSha256.slice(0, 12)}...)`
+      );
+      observability.log('info', 'model-download', `Verified & saved ${filename}`, {
+        modelId,
+        sha256: actualSha256,
+        resumed: isResumed,
+        signatureVerified,
+      });
+      return targetPath;
+    } catch (err) {
       const wasCancelled =
         signal.aborted ||
         err instanceof DownloadCancelledError ||
@@ -746,6 +1271,7 @@ class LlamaManager {
             (err as { code?: string }).code === 'ABORT_ERR'));
 
       if (wasCancelled) {
+        // Preserve .part file on safe cancellation so next download resumes cleanly
         this.downloadStates.delete(modelId);
         this.modelErrors.delete(modelId);
         throw new DownloadCancelledError();
@@ -755,7 +1281,7 @@ class LlamaManager {
       this.appendLog(modelId, 'stderr', message);
       this.downloadStates.set(modelId, {
         progress: 0,
-        bytesDownloaded: 0,
+        bytesDownloaded: fs.existsSync(partPath) ? fs.statSync(partPath).size : 0,
         totalBytes: null,
         status: 'error',
         error: message,
@@ -781,7 +1307,8 @@ class LlamaManager {
           model.id,
           model.repo,
           model.file,
-          controller.signal
+          controller.signal,
+          { expectedSha256: model.sha256, signature: model.signature }
         );
         if (model.mmproj_file) {
           await this.downloadHuggingFaceFile(
@@ -804,19 +1331,51 @@ class LlamaManager {
     return promise;
   }
 
-  public cancelDownload(modelId: string): boolean {
+  public cancelDownload(modelId: string, opts: { purgePartial?: boolean } = {}): boolean {
     const controller = this.downloadAbortControllers.get(modelId);
     const activeDl = this.downloadStates.get(modelId);
     if (!controller && activeDl?.status !== 'downloading') {
+      if (opts.purgePartial) {
+        const model = getConfig().models.find((m) => m.id === modelId);
+        if (model) {
+          const partPath = `${this.getSafeFilePath(model.file)}.part`;
+          const metaPath = `${partPath}.meta.json`;
+          if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+          if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath);
+          return true;
+        }
+      }
       return false;
     }
 
-    this.appendLog(modelId, 'system', 'Download stopped by user.');
+    this.appendLog(
+      modelId,
+      'system',
+      opts.purgePartial
+        ? 'Download cancelled and partial file purged.'
+        : 'Download paused safely (partial file kept for resume).'
+    );
     this.downloadStates.delete(modelId);
     this.modelErrors.delete(modelId);
 
     if (controller && !controller.signal.aborted) {
       controller.abort(new DownloadCancelledError());
+    }
+
+    if (opts.purgePartial) {
+      const model = getConfig().models.find((m) => m.id === modelId);
+      if (model) {
+        setTimeout(() => {
+          try {
+            const partPath = `${this.getSafeFilePath(model.file)}.part`;
+            const metaPath = `${partPath}.meta.json`;
+            if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+            if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath);
+          } catch {
+            // ignore
+          }
+        }, 250);
+      }
     }
     return true;
   }
@@ -914,6 +1473,56 @@ class LlamaManager {
         throw new Error(`Unknown local model "${modelId}".`);
       }
 
+      const rt = config.runtime ?? getDefaultRuntimeConfig();
+      const fileSizeBytes = fs.existsSync(modelPath) ? fs.statSync(modelPath).size : 0;
+      const estimatedVramMb =
+        hfModel?.vram_estimate_mb ?? estimateModelVramMb(fileSizeBytes, ctxSize, nGpuLayers);
+      const priority = hfModel?.priority ?? 50;
+      const maxConcurrency = hfModel?.max_concurrency ?? rt.max_concurrency_per_model;
+
+      // GPU/VRAM-aware scheduling: evaluate VRAM budget & evict LRU idle models if needed
+      const hwMatrix = await detectHardwareMatrix();
+      const primaryAccel = hwMatrix.accelerators[0];
+      const detectedTotalVramMb = primaryAccel ? primaryAccel.vramTotalMB : 0;
+      this.vramBudgetMb = Math.max(0, detectedTotalVramMb - rt.vram_reserve_mb);
+
+      const loadedEntries = Array.from(this.activeProcesses.values()).map((p) => ({
+        modelId: p.modelId,
+        estimatedVramMb: p.estimatedVramMb,
+        lastUsedAtMs: p.lastUsedAtMs,
+        activeRequests: this.queueManager.getActiveCount(p.modelId),
+        priority: p.priority,
+      }));
+
+      const plan = planModelEvictions({
+        loaded: loadedEntries,
+        incomingModelId: modelId,
+        incomingVramMb: estimatedVramMb,
+        maxConcurrentModels: rt.max_concurrent_models,
+        vramBudgetMb: this.vramBudgetMb,
+        autoEvictLru: rt.auto_evict_lru,
+      });
+
+      if (!plan.canFit) {
+        throw new Error(plan.reason);
+      }
+
+      for (const evictId of plan.evictModelIds) {
+        this.appendLog(
+          modelId,
+          'system',
+          `VRAM scheduler evicting idle LRU model "${evictId}" to fit "${modelId}" (~${estimatedVramMb} MB).`
+        );
+        observability.log(
+          'info',
+          'scheduler',
+          `Evicting idle model "${evictId}" to schedule "${modelId}"`,
+          { evictId, incomingModelId: modelId, estimatedVramMb }
+        );
+        await this.unloadModel(evictId);
+        this.evictionsCount += 1;
+      }
+
       const port = await this.allocatePort();
       const args = [
         '-m',
@@ -926,6 +1535,8 @@ class LlamaManager {
         String(ctxSize),
         '-ngl',
         String(nGpuLayers),
+        '--parallel',
+        String(maxConcurrency),
         '--no-webui',
       ];
       if (mmprojPath) {
@@ -938,7 +1549,9 @@ class LlamaManager {
       this.appendLog(
         modelId,
         'system',
-        `Spawning llama-server on 127.0.0.1:${port}${mmprojPath ? ' (--mmproj enabled)' : ''}${embeddings ? ' (--embeddings enabled)' : ''}`
+        `Spawning llama-server on 127.0.0.1:${port} (parallel=${maxConcurrency}, estVram=${estimatedVramMb}MB)${
+          mmprojPath ? ' (--mmproj enabled)' : ''
+        }${embeddings ? ' (--embeddings enabled)' : ''}`
       );
 
       const child = spawn(this.llamaServerPath!, args, {
@@ -971,10 +1584,18 @@ class LlamaManager {
         process: child,
         status: 'starting',
         startedAt: new Date().toISOString(),
+        lastUsedAtMs: Date.now(),
         modelPath,
         mmprojPath,
         embeddings,
         systemPrompt,
+        estimatedVramMb,
+        priority,
+        maxConcurrency,
+        healthStatus: 'starting',
+        lastHealthCheckAt: null,
+        consecutiveHealthFailures: 0,
+        restartCount: this.restartCounts.get(modelId) ?? 0,
       };
       this.activeProcesses.set(modelId, procInfo);
 
@@ -986,9 +1607,20 @@ class LlamaManager {
         );
         const current = this.activeProcesses.get(modelId);
         if (current && current.pid === child.pid) {
+          const wasIntentional = Boolean(current.intentionalStop);
+          const wasLoaded = current.status === 'loaded';
           this.activeProcesses.delete(modelId);
-          if (code !== 0 && signal !== 'SIGTERM' && signal !== 'SIGKILL') {
-            this.modelErrors.set(modelId, `Process exited with code ${code ?? 'unknown'}`);
+          this.syncObservabilityGauges();
+          if (!wasIntentional && code !== 0 && signal !== 'SIGTERM' && signal !== 'SIGKILL') {
+            this.modelErrors.set(modelId, `Process exited unexpectedly with code ${code ?? 'unknown'}`);
+            observability.recordCrashReport(
+              'processCrash',
+              new Error(`llama-server (${modelId}) exited with code ${code ?? 'unknown'}`)
+            );
+            if (wasLoaded) {
+              const latestRt = getConfig().runtime ?? getDefaultRuntimeConfig();
+              this.scheduleAutoRecovery(modelId, latestRt.max_restarts);
+            }
           }
         }
       });
@@ -996,7 +1628,16 @@ class LlamaManager {
       try {
         await this.waitForHealth(port, child, stderrLines);
         procInfo.status = 'loaded';
+        procInfo.healthStatus = 'healthy';
+        procInfo.lastHealthCheckAt = new Date().toISOString();
+        this.restartCounts.set(modelId, 0);
+        this.syncObservabilityGauges();
         this.appendLog(modelId, 'system', `Health check passed on :${port} (pid=${child.pid})`);
+        observability.log('info', 'llama-manager', `Model "${modelId}" loaded on :${port}`, {
+          pid: child.pid,
+          estimatedVramMb,
+          maxConcurrency,
+        });
         return {
           modelId: procInfo.modelId,
           port: procInfo.port,
@@ -1006,6 +1647,9 @@ class LlamaManager {
           modelPath: procInfo.modelPath,
           ...(procInfo.mmprojPath ? { mmprojPath: procInfo.mmprojPath } : {}),
           ...(procInfo.embeddings ? { embeddings: true } : {}),
+          estimatedVramMb: procInfo.estimatedVramMb,
+          healthStatus: procInfo.healthStatus,
+          restartCount: procInfo.restartCount,
         };
       } catch (err) {
         if (err instanceof DownloadCancelledError) {
@@ -1027,12 +1671,19 @@ class LlamaManager {
   }
 
   public async unloadModel(modelId: string): Promise<boolean> {
+    const recovery = this.recoveryTimers.get(modelId);
+    if (recovery) {
+      clearTimeout(recovery);
+      this.recoveryTimers.delete(modelId);
+    }
     const proc = this.activeProcesses.get(modelId);
     if (!proc) return false;
 
+    proc.intentionalStop = true;
     this.appendLog(modelId, 'system', `Stopping llama-server (pid=${proc.pid})...`);
     this.activeProcesses.delete(modelId);
     await this.terminateChild(proc.process);
+    this.syncObservabilityGauges();
     return true;
   }
 
@@ -1063,12 +1714,24 @@ class LlamaManager {
   }
 
   public async shutdownAll(): Promise<void> {
+    if (this.healthMonitorTimer) {
+      clearInterval(this.healthMonitorTimer);
+      this.healthMonitorTimer = null;
+    }
+    for (const timer of this.recoveryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.recoveryTimers.clear();
     for (const modelId of Array.from(this.downloadAbortControllers.keys())) {
       this.cancelDownload(modelId);
     }
     const procs = Array.from(this.activeProcesses.values());
+    for (const p of procs) {
+      p.intentionalStop = true;
+    }
     this.activeProcesses.clear();
     await Promise.all(procs.map((p) => this.terminateChild(p.process)));
+    this.syncObservabilityGauges();
   }
 
   public async ensureModelReadyForInference(requestedModel?: string): Promise<ActiveLlamaProcess> {

@@ -1,13 +1,31 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import next from 'next';
-import type { ApiKeyScope, SecurityRole, UserQuotaLimits } from './lib/types';
+import type { ApiKeyScope, OpsOverviewPayload, SecurityRole, UserQuotaLimits } from './lib/types';
 import { benchmarkManager, BENCHMARK_PROMPTS } from './server/benchmarkManager';
-import { ensureConfigExists, loadConfig, saveConfigFromYaml, saveConfigObject } from './server/config';
+import {
+  ensureConfigExists,
+  loadConfig,
+  migrateConfigSchema,
+  saveConfigFromYaml,
+  saveConfigObject,
+  validateConfigDryRun,
+} from './server/config';
+import { detectHardwareMatrix } from './server/hardwareMatrix';
 import { listHuggingFaceRepoGgufFiles, searchHuggingFaceGgufRepos } from './server/hfSearch';
 import { DownloadCancelledError, llamaManager } from './server/llamaManager';
 import { mergeManager } from './server/mergeManager';
+import { APP_VERSION, observability } from './server/observability';
 import { scanOllamaModels } from './server/ollamaScanner';
+import {
+  checkForUpdates,
+  createBackup,
+  deleteBackup,
+  getCachedUpdateCheck,
+  listBackups,
+  restoreBackup,
+} from './server/opsManager';
 import { createOpenAIRouter, isCloudAvailable } from './server/router';
 import { scratchManager } from './server/scratchManager';
 import {
@@ -154,6 +172,7 @@ function requireAccess(
 }
 
 async function bootstrap(): Promise<void> {
+  observability.installCrashHooks();
   securityManager.setNetworkBinding(host, port);
   ensureConfigExists();
   loadConfig();
@@ -168,13 +187,46 @@ async function bootstrap(): Promise<void> {
   const app = express();
   app.set('trust proxy', 1);
 
-  // Baseline security headers for all responses
+  // Baseline security headers, request correlation IDs, tracing, metrics & drain guard
   app.use((req: Request, res: Response, nextFn: NextFunction) => {
+    const incomingId =
+      typeof req.headers['x-request-id'] === 'string' && req.headers['x-request-id'].trim()
+        ? req.headers['x-request-id'].trim().slice(0, 64)
+        : crypto.randomUUID().replace(/-/g, '').slice(0, 16);
+    res.setHeader('X-Request-Id', incomingId);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'same-origin');
     res.setHeader('Permissions-Policy', 'camera=(), geolocation=()');
     if (req.path.startsWith('/api/') || req.path.startsWith('/v1/')) {
       res.setHeader('Cache-Control', 'no-store');
+    }
+
+    const isProbe = req.path === '/api/healthz' || req.path === '/api/readyz';
+    if (observability.isDraining() && !isProbe && (req.path.startsWith('/api/') || req.path.startsWith('/v1/'))) {
+      res.setHeader('Connection', 'close');
+      res.setHeader('Retry-After', '5');
+      res.status(503).json({
+        error: 'Server is draining in-flight requests for graceful shutdown.',
+      });
+      return;
+    }
+
+    const startMs = Date.now();
+    const trackApi = req.path.startsWith('/api/') || req.path.startsWith('/v1/');
+    if (trackApi) {
+      observability.trackRequestStart();
+      const span =
+        req.path !== '/api/telemetry' && req.path !== '/api/healthz' && req.path !== '/api/readyz'
+          ? observability.startSpan(`${req.method} ${req.path}`, 'http', incomingId, {
+              method: req.method,
+              path: req.path,
+            })
+          : null;
+      res.once('finish', () => {
+        const durationMs = Math.max(0, Date.now() - startMs);
+        observability.trackRequestEnd(res.statusCode, durationMs);
+        span?.end(res.statusCode >= 500 ? 'error' : 'ok', { statusCode: res.statusCode });
+      });
     }
     nextFn();
   });
@@ -202,7 +254,7 @@ async function bootstrap(): Promise<void> {
       res.setHeader('Vary', 'Origin');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-API-Key, X-Requested-With'
+        'Content-Type, Authorization, X-API-Key, X-Requested-With, X-Request-Id'
       );
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       res.setHeader('Access-Control-Max-Age', '600');
@@ -219,11 +271,32 @@ async function bootstrap(): Promise<void> {
 
   app.use(express.json({ limit: '25mb' }));
 
-  // --- Public Health & Authentication Endpoints ---
+  // --- Public Kubernetes Liveness, Readiness & Baseline Health Endpoints ---
+  app.get('/api/healthz', (_req: Request, res: Response) => {
+    const snap = observability.getMetricsSnapshot();
+    res.json({
+      status: 'alive',
+      version: APP_VERSION,
+      uptimeSeconds: snap.uptimeSeconds,
+    });
+  });
+
+  app.get('/api/readyz', (_req: Request, res: Response) => {
+    const draining = observability.isDraining();
+    const ready = !draining;
+    res.status(ready ? 200 : 503).json({
+      status: ready ? 'ready' : 'draining',
+      ready,
+      draining,
+      inFlightRequests: observability.getInFlightRequests(),
+    });
+  });
+
   app.get('/api/health', (_req: Request, res: Response) => {
     const posture = securityManager.getNetworkPosture();
     res.json({
-      status: 'ok',
+      status: observability.isDraining() ? 'draining' : 'ok',
+      version: APP_VERSION,
       runtimeMode: llamaManager.runtimeMode,
       cloudAvailable: isCloudAvailable(),
       setupRequired: securityManager.isSetupRequired(),
@@ -750,6 +823,7 @@ async function bootstrap(): Promise<void> {
         typeof body?.yaml === 'string'
           ? saveConfigFromYaml(body.yaml)
           : saveConfigObject(body?.config ?? body);
+      llamaManager.syncRuntimeConfig();
       securityManager.recordAudit({
         actor: getAuthCtx(req),
         action: 'config.update',
@@ -1750,6 +1824,341 @@ async function bootstrap(): Promise<void> {
     });
   });
 
+  // --- Production Operations, Observability, Lifecycle & Disaster Recovery Endpoints ---
+  app.get('/api/metrics', (req: Request, res: Response) => {
+    const publicMetrics = process.env.OMNIRUN_METRICS_PUBLIC === 'true';
+    if (
+      !publicMetrics &&
+      !requireAccess(req, res, {
+        minRole: 'operator',
+        action: 'ops.metrics.read',
+        resource: 'metrics',
+      })
+    ) {
+      return;
+    }
+    if (req.query.format === 'json' || req.headers.accept?.includes('application/json')) {
+      res.json(observability.getMetricsSnapshot());
+      return;
+    }
+    res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+    res.send(observability.renderPrometheusMetrics());
+  });
+
+  app.get('/api/ops/overview', async (req: Request, res: Response) => {
+    if (
+      !requireAccess(req, res, {
+        minRole: 'operator',
+        action: 'ops.overview.read',
+        resource: 'ops-overview',
+      })
+    ) {
+      return;
+    }
+    try {
+      const hardwareMatrix = await detectHardwareMatrix();
+      const payload: OpsOverviewPayload = {
+        appVersion: APP_VERSION,
+        nodeVersion: process.version,
+        draining: observability.isDraining(),
+        metrics: observability.getMetricsSnapshot(),
+        scheduler: llamaManager.getSchedulerState(),
+        hardwareMatrix,
+        llamaVersion: llamaManager.getLlamaVersion(),
+        alerts: observability.getAlerts(),
+        traces: observability.getTraces(80),
+        logs: observability.getLogs(120),
+        backups: listBackups(),
+        crashes: observability.listCrashReports(30),
+        updateCheck: getCachedUpdateCheck(),
+      };
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to build operations overview.',
+      });
+    }
+  });
+
+  app.get('/api/ops/compatibility', async (req: Request, res: Response) => {
+    if (
+      !requireAccess(req, res, {
+        minRole: 'operator',
+        action: 'ops.compatibility.read',
+        resource: 'model-compatibility',
+      })
+    ) {
+      return;
+    }
+    try {
+      const report = await llamaManager.getCompatibilityReport();
+      res.json(report);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to inspect model compatibility.',
+      });
+    }
+  });
+
+  app.post('/api/ops/models/migrate', async (req: Request, res: Response) => {
+    if (
+      !requireAccess(req, res, {
+        minRole: 'admin',
+        scope: 'admin',
+        action: 'ops.models.migrate',
+        resource: 'model-cache',
+      })
+    ) {
+      return;
+    }
+    try {
+      const report = await llamaManager.migrateModelCache();
+      securityManager.recordAudit({
+        actor: getAuthCtx(req),
+        action: 'ops.models.migrate',
+        resource: 'model-cache',
+        outcome: 'allow',
+        ip: getClientIp(req),
+        detail: `Scanned ${report.scannedFiles} models, migrated ${report.migratedLegacyFiles.length} item(s)`,
+      });
+      res.json(report);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Model cache migration failed.',
+      });
+    }
+  });
+
+  app.post('/api/ops/config/validate', (req: Request, res: Response) => {
+    if (
+      !requireAccess(req, res, {
+        minRole: 'operator',
+        action: 'ops.config.validate',
+        resource: 'omnirun.yaml',
+      })
+    ) {
+      return;
+    }
+    const body = (req.body ?? {}) as { yaml?: unknown; config?: unknown };
+    const report =
+      typeof body.yaml === 'string'
+        ? validateConfigDryRun(body.yaml)
+        : validateConfigDryRun(body.config ?? loadConfig().yamlText);
+    res.json(report);
+  });
+
+  app.post('/api/ops/config/migrate', (req: Request, res: Response) => {
+    if (
+      !requireAccess(req, res, {
+        minRole: 'admin',
+        scope: 'admin',
+        action: 'ops.config.migrate',
+        resource: 'omnirun.yaml',
+      })
+    ) {
+      return;
+    }
+    try {
+      const { config } = loadConfig();
+      const migration = migrateConfigSchema(config);
+      const saved = saveConfigObject(migration.config);
+      llamaManager.syncRuntimeConfig();
+      securityManager.recordAudit({
+        actor: getAuthCtx(req),
+        action: 'ops.config.migrate',
+        resource: 'omnirun.yaml',
+        outcome: 'allow',
+        ip: getClientIp(req),
+        detail: `v${migration.fromVersion} -> v${migration.toVersion}`,
+      });
+      res.json({
+        migrated: migration.migrated,
+        fromVersion: migration.fromVersion,
+        toVersion: migration.toVersion,
+        changes: migration.changes,
+        yaml: saved.yamlText,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Config schema migration failed.',
+      });
+    }
+  });
+
+  app.get('/api/ops/backups', (req: Request, res: Response) => {
+    if (
+      !requireAccess(req, res, {
+        minRole: 'operator',
+        action: 'ops.backups.list',
+        resource: 'backups',
+      })
+    ) {
+      return;
+    }
+    res.json({ backups: listBackups() });
+  });
+
+  app.post('/api/ops/backups', (req: Request, res: Response) => {
+    if (
+      !requireAccess(req, res, {
+        minRole: 'admin',
+        scope: 'admin',
+        action: 'ops.backups.create',
+        resource: 'backups',
+      })
+    ) {
+      return;
+    }
+    try {
+      const body = (req.body ?? {}) as { label?: unknown };
+      const label = typeof body.label === 'string' ? body.label : 'Manual snapshot';
+      const actor = getAuthCtx(req)?.user.username ?? 'admin';
+      const backup = createBackup(label, actor);
+      securityManager.recordAudit({
+        actor: getAuthCtx(req),
+        action: 'ops.backups.create',
+        resource: `backup:${backup.id}`,
+        outcome: 'allow',
+        ip: getClientIp(req),
+      });
+      res.status(201).json({ backup, backups: listBackups() });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to create backup.',
+      });
+    }
+  });
+
+  app.post('/api/ops/backups/:id/restore', (req: Request, res: Response) => {
+    if (
+      !requireAccess(req, res, {
+        minRole: 'admin',
+        scope: 'admin',
+        action: 'ops.backups.restore',
+        resource: `backup:${req.params.id}`,
+      })
+    ) {
+      return;
+    }
+    try {
+      const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+      const actor = getAuthCtx(req)?.user.username ?? 'admin';
+      const result = restoreBackup(id || '', actor);
+      llamaManager.syncRuntimeConfig();
+      securityManager.recordAudit({
+        actor: getAuthCtx(req),
+        action: 'ops.backups.restore',
+        resource: `backup:${id}`,
+        outcome: 'allow',
+        ip: getClientIp(req),
+        detail: `Restored ${result.restoredFiles.join(', ')}`,
+      });
+      res.json({ ...result, backups: listBackups() });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to restore backup.',
+      });
+    }
+  });
+
+  app.delete('/api/ops/backups/:id', (req: Request, res: Response) => {
+    if (
+      !requireAccess(req, res, {
+        minRole: 'admin',
+        scope: 'admin',
+        action: 'ops.backups.delete',
+        resource: `backup:${req.params.id}`,
+      })
+    ) {
+      return;
+    }
+    try {
+      const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+      const deleted = deleteBackup(id || '');
+      if (!deleted) {
+        res.status(404).json({ error: 'Backup not found.' });
+        return;
+      }
+      securityManager.recordAudit({
+        actor: getAuthCtx(req),
+        action: 'ops.backups.delete',
+        resource: `backup:${id}`,
+        outcome: 'allow',
+        ip: getClientIp(req),
+      });
+      res.json({ ok: true, backups: listBackups() });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to delete backup.',
+      });
+    }
+  });
+
+  app.post('/api/ops/alerts/:id/ack', (req: Request, res: Response) => {
+    if (
+      !requireAccess(req, res, {
+        minRole: 'operator',
+        action: 'ops.alerts.ack',
+        resource: `alert:${req.params.id}`,
+      })
+    ) {
+      return;
+    }
+    const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const actor = getAuthCtx(req)?.user.username ?? 'operator';
+    const updated = observability.acknowledgeAlert(id || '', actor);
+    if (!updated) {
+      res.status(404).json({ error: 'Alert not found.' });
+      return;
+    }
+    res.json({ alert: updated, alerts: observability.getAlerts() });
+  });
+
+  app.get('/api/ops/updates', async (req: Request, res: Response) => {
+    if (
+      !requireAccess(req, res, {
+        minRole: 'operator',
+        action: 'ops.updates.check',
+        resource: 'updates',
+      })
+    ) {
+      return;
+    }
+    const result = await checkForUpdates();
+    res.json(result);
+  });
+
+  app.get('/api/ops/crashes', (req: Request, res: Response) => {
+    if (
+      !requireAccess(req, res, {
+        minRole: 'operator',
+        action: 'ops.crashes.list',
+        resource: 'crashes',
+      })
+    ) {
+      return;
+    }
+    res.json({ crashes: observability.listCrashReports(30) });
+  });
+
+  app.post('/api/ops/crashes/diagnostic', (req: Request, res: Response) => {
+    if (
+      !requireAccess(req, res, {
+        minRole: 'admin',
+        scope: 'admin',
+        action: 'ops.crashes.diagnostic',
+        resource: 'crashes',
+      })
+    ) {
+      return;
+    }
+    const report = observability.recordCrashReport(
+      'manualDiagnostic',
+      new Error('Manual diagnostic snapshot requested by operator')
+    );
+    res.status(201).json({ report, crashes: observability.listCrashReports(30) });
+  });
+
   app.use('/v1', createOpenAIRouter());
 
   app.all(/.*/, (req: Request, res: Response) => {
@@ -1757,6 +2166,12 @@ async function bootstrap(): Promise<void> {
   });
 
   const server = app.listen(port, host, () => {
+    observability.log(
+      'info',
+      'server',
+      `OmniRun v${APP_VERSION} listening on http://${host}:${port}`,
+      { mode: llamaManager.runtimeMode, cloud: isCloudAvailable() }
+    );
     console.log(
       `[OmniRun] Listening on http://${host}:${port} (mode=${llamaManager.runtimeMode}, cloud=${isCloudAvailable()})`
     );
@@ -1786,9 +2201,20 @@ async function bootstrap(): Promise<void> {
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    observability.setDraining(true);
     console.log(
-      `[OmniRun] Received ${signal}, stopping child llama-server, trainer, benchmark, and build processes...`
+      `[OmniRun] Received ${signal}, draining ${observability.getInFlightRequests()} in-flight request(s) before stopping child processes...`
     );
+
+    // Stop accepting new TCP connections immediately
+    server.close();
+
+    // Drain in-flight HTTP requests up to 8 seconds
+    const drainDeadline = Date.now() + 8000;
+    while (observability.getInFlightRequests() > 0 && Date.now() < drainDeadline) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+
     await Promise.all([
       llamaManager.shutdownAll(),
       trainManager.shutdown(),
@@ -1796,10 +2222,8 @@ async function bootstrap(): Promise<void> {
       scratchManager.shutdown(),
       benchmarkManager.shutdown(),
     ]);
-    server.close(() => {
-      process.exit(0);
-    });
-    setTimeout(() => process.exit(0), 4000).unref();
+    observability.log('info', 'lifecycle', `Graceful shutdown completed (${signal}).`);
+    process.exit(0);
   };
 
   process.on('SIGINT', () => void shutdown('SIGINT'));

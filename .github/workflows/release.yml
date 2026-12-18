@@ -1,0 +1,50 @@
+name: OmniRun Signed Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-sign:
+    name: Build, Verify & Sign Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run full validation & test suite
+        run: |
+          npx tsc --noEmit
+          npm run lint
+          npm test
+          npm run build
+
+      - name: Generate signed release manifest & SHA256SUMS
+        env:
+          OMNIRUN_RELEASE_PRIVKEY: ${{ secrets.OMNIRUN_RELEASE_PRIVKEY }}
+          OMNIRUN_RELEASE_PUBKEY: ${{ secrets.OMNIRUN_RELEASE_PUBKEY }}
+        run: |
+          npm run release:manifest
+          npm run release:verify
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: omnirun-release-manifest
+          path: |
+            release/release-manifest.json
+            release/SHA256SUMS.txt

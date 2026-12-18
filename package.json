@@ -7,7 +7,13 @@
     "build": "next build",
     "start": "tsx server.ts --prod",
     "lint": "eslint .",
-    "clean": "next clean"
+    "clean": "next clean",
+    "test:unit": "tsx --test tests/unit/lifecycle.test.ts tests/unit/hardware-and-ops.test.ts",
+    "test:integration": "tsx --test tests/integration/api-lifecycle.test.ts",
+    "test": "tsx --test tests/unit/lifecycle.test.ts tests/unit/hardware-and-ops.test.ts tests/integration/api-lifecycle.test.ts",
+    "smoke": "node scripts/smoke-test.mjs",
+    "release:manifest": "node scripts/release.mjs",
+    "release:verify": "node scripts/release.mjs --verify"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

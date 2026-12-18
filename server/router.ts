@@ -4,7 +4,8 @@ import express, { type Request, type Response } from 'express';
 import { buildReActSystemPrompt } from '../lib/reactTools';
 import type { ChatContentPart, ChatMessage, OmniRunMeta } from '../lib/types';
 import { getConfig } from './config';
-import { llamaManager } from './llamaManager';
+import { llamaManager, QueueBackpressureError } from './llamaManager';
+import { observability } from './observability';
 import { getDiscoveredOllamaModels } from './ollamaScanner';
 import {
   type AuthenticatedContext,
@@ -487,29 +488,40 @@ async function executeLocalCompletion(params: {
   } = params;
 
   const proc = await llamaManager.ensureModelReadyForInference(targetLocalModelId);
-  const localMessages = llamaManager.buildLocalMessages(messages, proc.systemPrompt);
-  const completionId = `chatcmpl-${crypto.randomUUID().slice(0, 12)}`;
-  const created = Math.floor(Date.now() / 1000);
-
-  const upstreamBody: Record<string, unknown> = {
+  const traceId =
+    typeof res.getHeader('X-Request-Id') === 'string'
+      ? String(res.getHeader('X-Request-Id'))
+      : undefined;
+  const span = observability.startSpan('inference.local', 'router', traceId, {
     model: proc.modelId,
-    messages: localMessages,
     stream,
-  };
-  if (typeof temperature === 'number') upstreamBody.temperature = temperature;
-  if (typeof maxTokens === 'number') upstreamBody.max_tokens = maxTokens;
-  if (stop && stop.length > 0) upstreamBody.stop = stop;
-
-  const upstream = await fetch(`http://127.0.0.1:${proc.port}/v1/chat/completions`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(upstreamBody),
   });
 
-  if (!upstream.ok) {
-    const errText = await upstream.text();
-    throw new Error(`llama-server error (${upstream.status}): ${errText}`);
-  }
+  const releaseSlot = await llamaManager.acquireInferenceSlot(proc.modelId);
+  try {
+    const localMessages = llamaManager.buildLocalMessages(messages, proc.systemPrompt);
+    const completionId = `chatcmpl-${crypto.randomUUID().slice(0, 12)}`;
+    const created = Math.floor(Date.now() / 1000);
+
+    const upstreamBody: Record<string, unknown> = {
+      model: proc.modelId,
+      messages: localMessages,
+      stream,
+    };
+    if (typeof temperature === 'number') upstreamBody.temperature = temperature;
+    if (typeof maxTokens === 'number') upstreamBody.max_tokens = maxTokens;
+    if (stop && stop.length > 0) upstreamBody.stop = stop;
+
+    const upstream = await fetch(`http://127.0.0.1:${proc.port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(upstreamBody),
+    });
+
+    if (!upstream.ok) {
+      const errText = await upstream.text();
+      throw new Error(`llama-server error (${upstream.status}): ${errText}`);
+    }
 
   if (stream) {
     if (!upstream.body) {
@@ -668,25 +680,32 @@ async function executeLocalCompletion(params: {
     status: 'ok',
   });
 
-  res.json({
-    id: data.id || completionId,
-    object: 'chat.completion',
-    created: data.created || created,
-    model: proc.modelId,
-    choices: data.choices || [
-      {
-        index: 0,
-        message: { role: 'assistant', content: replyText },
-        finish_reason: 'stop',
+    res.json({
+      id: data.id || completionId,
+      object: 'chat.completion',
+      created: data.created || created,
+      model: proc.modelId,
+      choices: data.choices || [
+        {
+          index: 0,
+          message: { role: 'assistant', content: replyText },
+          finish_reason: 'stop',
+        },
+      ],
+      usage: {
+        prompt_tokens: promptTokens,
+        completion_tokens: completionTokens,
+        total_tokens: promptTokens + completionTokens,
       },
-    ],
-    usage: {
-      prompt_tokens: promptTokens,
-      completion_tokens: completionTokens,
-      total_tokens: promptTokens + completionTokens,
-    },
-    omnirun_meta: meta,
-  });
+      omnirun_meta: meta,
+    });
+    span.end('ok', { completionTokens, tokensPerSec });
+  } catch (err) {
+    span.end('error');
+    throw err;
+  } finally {
+    releaseSlot();
+  }
 }
 
 function validateContentParts(rawContent: unknown): string | ChatContentPart[] | null {
@@ -1469,6 +1488,20 @@ export function createOpenAIRouter(): express.Router {
         }
       }
     } catch (err) {
+      if (err instanceof QueueBackpressureError) {
+        res.setHeader('Retry-After', String(err.retryAfterSeconds));
+        if (!res.headersSent) {
+          res.status(503).json({
+            error: {
+              message: err.message,
+              type: 'queue_backpressure',
+            },
+          });
+        } else {
+          res.end();
+        }
+        return;
+      }
       const errMsg = err instanceof Error ? err.message : 'Inference request failed.';
       recordErrorMetric('cloud', requestedModel, 'Inference failure', errMsg);
       if (!res.headersSent) {

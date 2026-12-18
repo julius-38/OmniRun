@@ -11,9 +11,26 @@ export interface OmniRunModelConfig {
   n_gpu_layers: number;
   ctx_size: number;
   system_prompt?: string;
+  sha256?: string;
+  signature?: string;
+  vram_estimate_mb?: number;
+  priority?: number;
+  max_concurrency?: number;
+}
+
+export interface OmniRunRuntimeConfig {
+  max_concurrent_models: number;
+  vram_reserve_mb: number;
+  max_queue_depth: number;
+  max_concurrency_per_model: number;
+  request_timeout_ms: number;
+  health_check_interval_ms: number;
+  max_restarts: number;
+  auto_evict_lru: boolean;
 }
 
 export interface OmniRunConfig {
+  schema_version?: number;
   routing: {
     default_mode: RoutingMode;
     max_local_tokens: number;
@@ -25,6 +42,7 @@ export interface OmniRunConfig {
     reasoning_model: string;
     temperature: number;
   };
+  runtime?: OmniRunRuntimeConfig;
   models: OmniRunModelConfig[];
   tools?: OmniRunToolsConfig;
 }
@@ -211,6 +229,17 @@ export interface ConfiguredModelState extends OmniRunModelConfig {
   port: number | null;
   pid: number | null;
   error: string | null;
+  hasPartialDownload?: boolean;
+  partialBytes?: number;
+  checksumVerified?: boolean;
+  verifiedSha256?: string | null;
+  signatureVerified?: boolean | null;
+  estimatedVramMb?: number;
+  activeRequests?: number;
+  queuedRequests?: number;
+  healthStatus?: 'healthy' | 'degraded' | 'starting' | 'unhealthy';
+  restartCount?: number;
+  compatibility?: GgufCompatibilityInfo | null;
 }
 
 export interface OllamaModelInfo {
@@ -316,6 +345,13 @@ export interface ActiveProcessInfo {
   modelPath: string;
   mmprojPath?: string;
   embeddings?: boolean;
+  estimatedVramMb?: number;
+  activeRequests?: number;
+  queuedRequests?: number;
+  lastUsedAt?: string;
+  lastHealthCheckAt?: string | null;
+  healthStatus?: 'healthy' | 'degraded' | 'starting' | 'unhealthy';
+  restartCount?: number;
 }
 
 export interface ProcessLogEntry {
@@ -351,6 +387,10 @@ export interface TelemetryPayload {
   };
   hardware: HardwareTelemetry;
   hardwareProfile: HardwareProfile;
+  hardwareMatrix?: HardwareMatrixReport;
+  scheduler?: ModelSchedulerState;
+  llamaVersion?: LlamaVersionInfo;
+  activeAlertCount?: number;
   storage: StorageBreakdown;
   quantizationStatus?: QuantizationStatus;
   activeModels: ActiveProcessInfo[];
@@ -800,5 +840,234 @@ export interface AuthStatusPayload {
   network: NetworkPostureInfo;
   policy: SecurityPolicyConfig;
 }
+
+export type HardwareVendor = 'nvidia' | 'amd' | 'intel' | 'apple' | 'cpu';
+export type HardwareBackend = 'cuda' | 'rocm' | 'metal' | 'sycl' | 'vulkan' | 'cpu';
+
+export interface HardwareAcceleratorInfo {
+  vendor: HardwareVendor;
+  backend: HardwareBackend;
+  name: string;
+  available: boolean;
+  unifiedMemory: boolean;
+  vramTotalMB: number;
+  vramUsedMB: number;
+  vramFreeMB: number;
+  utilizationPct: number;
+  driverOrRuntime: string;
+  recommendedFlags: string[];
+  notes: string;
+}
+
+export interface HardwareMatrixReport {
+  platform: string;
+  arch: string;
+  cpuModel: string;
+  cpuCores: number;
+  simdFeatures: string[];
+  preferredBackend: HardwareBackend;
+  accelerators: HardwareAcceleratorInfo[];
+  supportedTargets: Array<{
+    target: 'CPU' | 'NVIDIA' | 'AMD' | 'Intel' | 'Apple Silicon';
+    backend: HardwareBackend;
+    detected: boolean;
+    status: 'active' | 'available' | 'not-present';
+    summary: string;
+  }>;
+  detectedAt: string;
+}
+
+export interface GgufCompatibilityInfo {
+  validHeader: boolean;
+  magic: string;
+  ggufVersion: number | null;
+  tensorCount: number | null;
+  kvCount: number | null;
+  architecture: string | null;
+  quantization: string | null;
+  fileSizeBytes: number;
+  estimatedVramMb: number;
+  minLlamaBuild: number | null;
+  compatible: boolean;
+  warnings: string[];
+  migrationHint: string | null;
+}
+
+export interface LlamaVersionInfo {
+  binaryPath: string | null;
+  available: boolean;
+  rawVersion: string | null;
+  buildNumber: number | null;
+  commitHash: string | null;
+  minSupportedBuild: number;
+  compatible: boolean;
+  upgradeAdvice: string | null;
+}
+
+export interface RequestQueueSnapshot {
+  totalActive: number;
+  totalQueued: number;
+  maxQueueDepth: number;
+  maxConcurrencyPerModel: number;
+  totalCompleted: number;
+  totalRejected: number;
+  perModel: Record<
+    string,
+    {
+      active: number;
+      queued: number;
+      maxConcurrency: number;
+    }
+  >;
+}
+
+export interface ModelSchedulerState {
+  maxConcurrentModels: number;
+  loadedModelsCount: number;
+  vramBudgetMb: number;
+  vramAllocatedMb: number;
+  vramReserveMb: number;
+  autoEvictLru: boolean;
+  evictionsCount: number;
+  totalRestarts: number;
+  queue: RequestQueueSnapshot;
+  models: ActiveProcessInfo[];
+}
+
+export interface StructuredLogEntry {
+  id: string;
+  timestamp: string;
+  level: 'info' | 'warn' | 'error';
+  component: string;
+  traceId?: string;
+  message: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface TraceSpan {
+  spanId: string;
+  traceId: string;
+  name: string;
+  component: string;
+  startedAt: string;
+  durationMs: number;
+  status: 'ok' | 'error';
+  attributes: Record<string, string | number | boolean>;
+}
+
+export type AlertSeverity = 'info' | 'warning' | 'critical';
+
+export interface ActiveAlert {
+  id: string;
+  code: string;
+  severity: AlertSeverity;
+  title: string;
+  message: string;
+  triggeredAt: string;
+  lastSeenAt: string;
+  count: number;
+  acknowledged: boolean;
+  acknowledgedBy?: string;
+  acknowledgedAt?: string;
+}
+
+export interface BackupManifest {
+  id: string;
+  label: string;
+  createdAt: string;
+  createdBy: string;
+  appVersion: string;
+  schemaVersion: number;
+  sizeBytes: number;
+  sha256: string;
+  includedFiles: string[];
+  verified: boolean;
+}
+
+export interface CrashReportEntry {
+  id: string;
+  timestamp: string;
+  kind: 'uncaughtException' | 'unhandledRejection' | 'processCrash' | 'manualDiagnostic';
+  name: string;
+  message: string;
+  stackPreview: string;
+  appVersion: string;
+  nodeVersion: string;
+  platform: string;
+  arch: string;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  checkedAt: string;
+  sourceUrl: string | null;
+  signatureStatus: 'verified' | 'unsigned' | 'unconfigured' | 'invalid';
+  releaseNotesUrl: string | null;
+  status: 'up-to-date' | 'update-available' | 'offline' | 'error';
+  message: string;
+}
+
+export interface ConfigValidationReport {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  migrated: boolean;
+  fromVersion: number;
+  toVersion: number;
+  migrationChanges: string[];
+  normalizedYaml: string | null;
+}
+
+export interface ModelMigrationReport {
+  scannedFiles: number;
+  compatibleCount: number;
+  warningCount: number;
+  resumablePartials: Array<{
+    filename: string;
+    bytesDownloaded: number;
+    expectedSha256: string | null;
+  }>;
+  migratedLegacyFiles: string[];
+  llamaVersion: LlamaVersionInfo;
+  models: Array<{
+    modelId: string;
+    file: string;
+    downloaded: boolean;
+    compatibility: GgufCompatibilityInfo | null;
+  }>;
+}
+
+export interface MetricsSnapshot {
+  uptimeSeconds: number;
+  draining: boolean;
+  inFlightHttpRequests: number;
+  httpRequestsTotal: number;
+  httpErrors5xxTotal: number;
+  inferenceRequestsTotal: number;
+  inferenceTokensTotal: number;
+  queueRejectionsTotal: number;
+  modelRestartsTotal: number;
+  avgLatencyMs: number;
+  p95LatencyMs: number;
+}
+
+export interface OpsOverviewPayload {
+  appVersion: string;
+  nodeVersion: string;
+  draining: boolean;
+  metrics: MetricsSnapshot;
+  scheduler: ModelSchedulerState;
+  hardwareMatrix: HardwareMatrixReport;
+  llamaVersion: LlamaVersionInfo;
+  alerts: ActiveAlert[];
+  traces: TraceSpan[];
+  logs: StructuredLogEntry[];
+  backups: BackupManifest[];
+  crashes: CrashReportEntry[];
+  updateCheck: UpdateCheckResult | null;
+}
+
 
 

@@ -1,0 +1,11 @@
+node_modules
+.next
+.next-dev
+.git
+.env
+.env.local
+release
+coverage
+*.log
+.DS_Store
+Thumbs.db

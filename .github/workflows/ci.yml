@@ -1,0 +1,93 @@
+name: OmniRun CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-matrix:
+    name: Test (${{ matrix.os }} · Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [20, 22]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: ESLint validation
+        run: npm run lint
+
+      - name: Unit & integration tests
+        run: npm test
+
+      - name: Production build
+        run: npm run build
+
+      - name: Verify release manifest generation
+        run: npm run release:manifest && npm run release:verify
+
+  security-and-smoke:
+    name: Security Audit & Live Smoke Test
+    runs-on: ubuntu-latest
+    needs: test-matrix
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Dependency vulnerability check
+        run: npm audit --audit-level=high
+
+      - name: Static secret pattern scan
+        run: |
+          if grep -rnIE "(AIza[0-9A-Za-z_-]{35}|-----BEGIN (RSA|EC|OPENSSH) PRIVATE KEY-----)" app components lib server scripts; then
+            echo "Potential hardcoded secret detected!"
+            exit 1
+          fi
+
+      - name: Build & run live end-to-end smoke test
+        env:
+          PORT: "3055"
+          HOST: "127.0.0.1"
+          OMNIRUN_BASE_URL: "http://127.0.0.1:3055"
+        run: |
+          npm run build
+          npm start &
+          SERVER_PID=$!
+          trap "kill ${SERVER_PID} 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3055/api/readyz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          npm run smoke

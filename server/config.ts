@@ -3,9 +3,11 @@ import path from 'node:path';
 import { dump as yamlDump, load as yamlLoad } from 'js-yaml';
 import type {
   BuiltinToolId,
+  ConfigValidationReport,
   CustomWebhookTool,
   OmniRunConfig,
   OmniRunModelConfig,
+  OmniRunRuntimeConfig,
   OmniRunToolsConfig,
   RoutingMode,
   RssPreset,
@@ -13,12 +15,15 @@ import type {
 } from '../lib/types';
 
 export const CONFIG_PATH = path.resolve(process.cwd(), 'omnirun.yaml');
+export const CURRENT_CONFIG_SCHEMA_VERSION = 2;
 
 const REPO_REGEX = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/;
 const FILE_REGEX = /^[a-zA-Z0-9._-]+\.gguf$/;
 const MODEL_ID_REGEX = /^[a-zA-Z0-9._:-]+$/;
 const TOOL_ID_REGEX = /^[a-zA-Z0-9._:-]+$/;
 const ENV_NAME_REGEX = /^[A-Z0-9_]+$/;
+const SHA256_REGEX = /^[a-fA-F0-9]{64}$/;
+const SIGNATURE_REGEX = /^[A-Za-z0-9+/=_-]{64,256}$/;
 const VALID_BUILTINS: BuiltinToolId[] = [
   'weather_time',
   'web_search',
@@ -57,8 +62,22 @@ export function getDefaultToolsConfig(): OmniRunToolsConfig {
   };
 }
 
+export function getDefaultRuntimeConfig(): OmniRunRuntimeConfig {
+  return {
+    max_concurrent_models: 2,
+    vram_reserve_mb: 1024,
+    max_queue_depth: 32,
+    max_concurrency_per_model: 4,
+    request_timeout_ms: 120000,
+    health_check_interval_ms: 15000,
+    max_restarts: 3,
+    auto_evict_lru: true,
+  };
+}
+
 export function getDefaultConfig(): OmniRunConfig {
   return {
+    schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
     routing: {
       default_mode: 'auto',
       max_local_tokens: 4096,
@@ -70,6 +89,7 @@ export function getDefaultConfig(): OmniRunConfig {
       reasoning_model: 'gemini-2.5-pro',
       temperature: 0.7,
     },
+    runtime: getDefaultRuntimeConfig(),
     models: [
       {
         id: 'local-fast',
@@ -103,13 +123,20 @@ export function serializeConfigToYaml(config: OmniRunConfig): string {
       n_gpu_layers: m.n_gpu_layers,
       ctx_size: m.ctx_size,
       ...(m.system_prompt ? { system_prompt: m.system_prompt } : {}),
+      ...(m.sha256 ? { sha256: m.sha256 } : {}),
+      ...(m.signature ? { signature: m.signature } : {}),
+      ...(typeof m.vram_estimate_mb === 'number' ? { vram_estimate_mb: m.vram_estimate_mb } : {}),
+      ...(typeof m.priority === 'number' ? { priority: m.priority } : {}),
+      ...(typeof m.max_concurrency === 'number' ? { max_concurrency: m.max_concurrency } : {}),
     };
   }
 
   return yamlDump(
     {
+      schema_version: config.schema_version ?? CURRENT_CONFIG_SCHEMA_VERSION,
       routing: config.routing,
       cloud: config.cloud,
+      ...(config.runtime ? { runtime: config.runtime } : {}),
       models: modelsMap,
       ...(config.tools ? { tools: config.tools } : {}),
     },
@@ -164,6 +191,51 @@ function validateModelEntry(id: string, raw: Record<string, unknown>): OmniRunMo
       ? raw.system_prompt.trim()
       : undefined;
 
+  let sha256: string | undefined;
+  if (typeof raw.sha256 === 'string' && raw.sha256.trim().length > 0) {
+    const cleaned = raw.sha256.trim().toLowerCase();
+    if (!SHA256_REGEX.test(cleaned)) {
+      throw new Error(`Model "${id}" sha256 must be a 64-character hex digest.`);
+    }
+    sha256 = cleaned;
+  }
+
+  let signature: string | undefined;
+  if (typeof raw.signature === 'string' && raw.signature.trim().length > 0) {
+    const cleaned = raw.signature.trim();
+    if (!SIGNATURE_REGEX.test(cleaned)) {
+      throw new Error(`Model "${id}" signature must be a valid Ed25519 base64/hex signature.`);
+    }
+    signature = cleaned;
+  }
+
+  let vramEstimateMb: number | undefined;
+  if (raw.vram_estimate_mb !== undefined && raw.vram_estimate_mb !== null) {
+    const val = Number(raw.vram_estimate_mb);
+    if (!Number.isFinite(val) || val < 128 || val > 524288) {
+      throw new Error(`Model "${id}" vram_estimate_mb must be between 128 and 524288.`);
+    }
+    vramEstimateMb = Math.floor(val);
+  }
+
+  let priority: number | undefined;
+  if (raw.priority !== undefined && raw.priority !== null) {
+    const val = Number(raw.priority);
+    if (!Number.isFinite(val) || val < 0 || val > 100) {
+      throw new Error(`Model "${id}" priority must be between 0 and 100.`);
+    }
+    priority = Math.floor(val);
+  }
+
+  let maxConcurrency: number | undefined;
+  if (raw.max_concurrency !== undefined && raw.max_concurrency !== null) {
+    const val = Number(raw.max_concurrency);
+    if (!Number.isFinite(val) || val < 1 || val > 64) {
+      throw new Error(`Model "${id}" max_concurrency must be between 1 and 64.`);
+    }
+    maxConcurrency = Math.floor(val);
+  }
+
   return {
     id,
     repo,
@@ -173,6 +245,75 @@ function validateModelEntry(id: string, raw: Record<string, unknown>): OmniRunMo
     n_gpu_layers: nGpuLayers,
     ctx_size: ctxSize,
     ...(systemPrompt ? { system_prompt: systemPrompt } : {}),
+    ...(sha256 ? { sha256 } : {}),
+    ...(signature ? { signature } : {}),
+    ...(vramEstimateMb !== undefined ? { vram_estimate_mb: vramEstimateMb } : {}),
+    ...(priority !== undefined ? { priority } : {}),
+    ...(maxConcurrency !== undefined ? { max_concurrency: maxConcurrency } : {}),
+  };
+}
+
+function validateRuntimeSection(raw: unknown): OmniRunRuntimeConfig {
+  const defaults = getDefaultRuntimeConfig();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return defaults;
+  }
+  const obj = raw as Record<string, unknown>;
+  const clampInt = (val: unknown, fallback: number, min: number, max: number, name: string) => {
+    if (val === undefined || val === null) return fallback;
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < min || n > max) {
+      throw new Error(`runtime.${name} must be between ${min} and ${max}.`);
+    }
+    return Math.floor(n);
+  };
+
+  return {
+    max_concurrent_models: clampInt(
+      obj.max_concurrent_models,
+      defaults.max_concurrent_models,
+      1,
+      16,
+      'max_concurrent_models'
+    ),
+    vram_reserve_mb: clampInt(
+      obj.vram_reserve_mb,
+      defaults.vram_reserve_mb,
+      0,
+      65536,
+      'vram_reserve_mb'
+    ),
+    max_queue_depth: clampInt(
+      obj.max_queue_depth,
+      defaults.max_queue_depth,
+      1,
+      1024,
+      'max_queue_depth'
+    ),
+    max_concurrency_per_model: clampInt(
+      obj.max_concurrency_per_model,
+      defaults.max_concurrency_per_model,
+      1,
+      64,
+      'max_concurrency_per_model'
+    ),
+    request_timeout_ms: clampInt(
+      obj.request_timeout_ms,
+      defaults.request_timeout_ms,
+      5000,
+      600000,
+      'request_timeout_ms'
+    ),
+    health_check_interval_ms: clampInt(
+      obj.health_check_interval_ms,
+      defaults.health_check_interval_ms,
+      2000,
+      300000,
+      'health_check_interval_ms'
+    ),
+    max_restarts: clampInt(obj.max_restarts, defaults.max_restarts, 0, 20, 'max_restarts'),
+    auto_evict_lru:
+      typeof obj.auto_evict_lru === 'boolean' ? obj.auto_evict_lru : defaults.auto_evict_lru,
   };
 }
 
@@ -398,8 +539,15 @@ export function validateAndNormalizeConfig(parsed: unknown): OmniRunConfig {
   }
 
   const tools = validateToolsSection(doc.tools);
+  const runtime = validateRuntimeSection(doc.runtime);
+  const schemaVersionRaw = Number(doc.schema_version ?? CURRENT_CONFIG_SCHEMA_VERSION);
+  const schema_version =
+    Number.isInteger(schemaVersionRaw) && schemaVersionRaw >= 1
+      ? Math.max(schemaVersionRaw, CURRENT_CONFIG_SCHEMA_VERSION)
+      : CURRENT_CONFIG_SCHEMA_VERSION;
 
   return {
+    schema_version,
     routing: {
       default_mode,
       max_local_tokens: Math.floor(maxLocalTokens),
@@ -411,9 +559,161 @@ export function validateAndNormalizeConfig(parsed: unknown): OmniRunConfig {
       reasoning_model,
       temperature,
     },
+    runtime,
     models,
     tools,
   };
+}
+
+export function migrateConfigSchema(raw: unknown): {
+  migrated: boolean;
+  fromVersion: number;
+  toVersion: number;
+  changes: string[];
+  config: OmniRunConfig;
+} {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('YAML root must be a configuration object.');
+  }
+
+  const clone: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
+  const rawVersion = Number(clone.schema_version ?? 1);
+  const fromVersion = Number.isInteger(rawVersion) && rawVersion >= 1 ? rawVersion : 1;
+  const changes: string[] = [];
+
+  if (fromVersion < CURRENT_CONFIG_SCHEMA_VERSION) {
+    changes.push(`Upgraded schema_version from v${fromVersion} to v${CURRENT_CONFIG_SCHEMA_VERSION}.`);
+  }
+
+  const hadRuntime = Boolean(clone.runtime && typeof clone.runtime === 'object' && !Array.isArray(clone.runtime));
+  const rt: Record<string, unknown> = hadRuntime
+    ? { ...(clone.runtime as Record<string, unknown>) }
+    : {};
+
+  // Migrate legacy llama_cpp top-level keys if present in older user configs
+  if (clone.llama_cpp && typeof clone.llama_cpp === 'object' && !Array.isArray(clone.llama_cpp)) {
+    const legacy = clone.llama_cpp as Record<string, unknown>;
+    if (typeof legacy.max_parallel === 'number' && rt.max_concurrency_per_model === undefined) {
+      rt.max_concurrency_per_model = legacy.max_parallel;
+      changes.push('Migrated legacy llama_cpp.max_parallel to runtime.max_concurrency_per_model.');
+    }
+    if (typeof legacy.max_models === 'number' && rt.max_concurrent_models === undefined) {
+      rt.max_concurrent_models = legacy.max_models;
+      changes.push('Migrated legacy llama_cpp.max_models to runtime.max_concurrent_models.');
+    }
+    delete clone.llama_cpp;
+  }
+
+  if (!hadRuntime) {
+    clone.runtime = { ...getDefaultRuntimeConfig(), ...rt };
+    changes.push('Added default runtime scheduler, queue, health check, and auto-eviction block.');
+  } else {
+    clone.runtime = rt;
+  }
+
+  if (Array.isArray(clone.models)) {
+    changes.push('Normalized legacy models array format into canonical model map.');
+  }
+
+  clone.schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
+  const config = validateAndNormalizeConfig(clone);
+
+  return {
+    migrated: changes.length > 0,
+    fromVersion,
+    toVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    changes,
+    config,
+  };
+}
+
+export function validateConfigDryRun(yamlOrObject: string | unknown): ConfigValidationReport {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  let parsed: unknown = yamlOrObject;
+  if (typeof yamlOrObject === 'string') {
+    if (!yamlOrObject.trim()) {
+      return {
+        valid: false,
+        errors: ['Configuration YAML cannot be empty.'],
+        warnings: [],
+        migrated: false,
+        fromVersion: 1,
+        toVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+        migrationChanges: [],
+        normalizedYaml: null,
+      };
+    }
+    try {
+      parsed = yamlLoad(yamlOrObject);
+    } catch (err) {
+      return {
+        valid: false,
+        errors: [err instanceof Error ? `YAML parse error: ${err.message}` : 'Invalid YAML syntax.'],
+        warnings: [],
+        migrated: false,
+        fromVersion: 1,
+        toVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+        migrationChanges: [],
+        normalizedYaml: null,
+      };
+    }
+  }
+
+  try {
+    const migration = migrateConfigSchema(parsed);
+    const { config } = migration;
+
+    if (config.models.length === 0) {
+      warnings.push('No local GGUF models configured; local inference will rely on Ollama discovery.');
+    }
+    const seenIds = new Set<string>();
+    for (const m of config.models) {
+      if (seenIds.has(m.id)) {
+        errors.push(`Duplicate model id "${m.id}".`);
+      }
+      seenIds.add(m.id);
+      if (m.ctx_size > 32768) {
+        warnings.push(
+          `Model "${m.id}" requests ctx_size=${m.ctx_size}; ensure sufficient VRAM/RAM for KV cache.`
+        );
+      }
+      if (!m.sha256) {
+        warnings.push(
+          `Model "${m.id}" has no pinned sha256; Hugging Face LFS metadata will be checked when available.`
+        );
+      }
+    }
+
+    if ((config.runtime?.max_concurrent_models ?? 2) > 4) {
+      warnings.push(
+        `runtime.max_concurrent_models=${config.runtime?.max_concurrent_models} may exceed VRAM on single-GPU workstations.`
+      );
+    }
+
+    return {
+      valid: errors.length === 0,
+      errors,
+      warnings,
+      migrated: migration.migrated,
+      fromVersion: migration.fromVersion,
+      toVersion: migration.toVersion,
+      migrationChanges: migration.changes,
+      normalizedYaml: errors.length === 0 ? serializeConfigToYaml(config) : null,
+    };
+  } catch (err) {
+    return {
+      valid: false,
+      errors: [err instanceof Error ? err.message : 'Configuration validation failed.'],
+      warnings,
+      migrated: false,
+      fromVersion: 1,
+      toVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+      migrationChanges: [],
+      normalizedYaml: null,
+    };
+  }
 }
 
 let cachedConfig: OmniRunConfig | null = null;

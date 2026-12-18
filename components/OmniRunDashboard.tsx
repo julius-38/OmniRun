@@ -35,6 +35,7 @@ import { HardwareCards } from './HardwareCards';
 import { type ActiveTab, HeaderBar } from './HeaderBar';
 import { HfModelBrowser } from './HfModelBrowser';
 import { ModelManager } from './ModelManager';
+import { OpsStudio } from './OpsStudio';
 import { ProcessLogs } from './ProcessLogs';
 import { SecurityStudio } from './SecurityStudio';
 import { TelemetryLog } from './TelemetryLog';
@@ -540,6 +541,21 @@ export function OmniRunDashboard() {
               runtimeMode={runtimeMode}
               hardwareProfile={telemetry?.hardwareProfile ?? null}
               onModelRegistered={fetchTelemetry}
+            />
+          </motion.div>
+        ) : activeTab === 'ops' ? (
+          <motion.div
+            key="ops"
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+          >
+            <OpsStudio
+              currentUser={currentUser}
+              onConfigOrModelsChanged={() => {
+                void fetchTelemetry();
+                void fetchToolsRegistry();
+              }}
             />
           </motion.div>
         ) : activeTab === 'security' ? (
