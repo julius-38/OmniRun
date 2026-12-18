@@ -83,7 +83,7 @@ set "LLAMA_SERVER_BIN=C:\llama\llama-server.exe"
 set "OLLAMA_MODELS=C:\Users\%USERNAME%\.ollama\models"
 set "PORT=3000"
 set "NODE_ENV=production"
-npm start
+npx tsx server.ts
 ```
 
 Set `LLAMA_SERVER_BIN` to the real executable. Only set `OLLAMA_MODELS` when your Ollama models use a custom directory.
@@ -189,7 +189,7 @@ The `.env.example` file documents the available values, but OmniRun does not rea
 ## Troubleshooting
 
 - **Cloud Sandbox mode:** set `LLAMA_SERVER_BIN` to the executable or add `llama-server` to `PATH`.
-- **CSS or styles missing:** run `npm install` again. If native packages were blocked, use `npm install-scripts approve` if supported by your npm version, then run `npm install` again.
+- **CSS or styles missing:** run `npm install` again. If native packages were blocked, use npm's build-script approval command for that npm version, then run `npm install` again.
 - **Server does not start:** confirm Node.js 20+ and run `npm install` again; for development, use `npm run dev`.
 - **Ollama models are missing:** set `OLLAMA_MODELS` to the directory containing `manifests/` and `blobs/`.
 - **Port already in use:** set `PORT` to another value, such as `3001`.
