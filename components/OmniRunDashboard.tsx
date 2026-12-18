@@ -173,12 +173,28 @@ export function OmniRunDashboard() {
   }, [fetchTelemetry, fetchToolsRegistry]);
 
   const handleDownloadModel = async (id: string) => {
-    const res = await fetch(`/api/models/${encodeURIComponent(id)}/download`, {
+    const quickPoll = setTimeout(() => void fetchTelemetry(), 250);
+    try {
+      const res = await fetch(`/api/models/${encodeURIComponent(id)}/download`, {
+        method: 'POST',
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to download ${id}`);
+      }
+      await fetchTelemetry();
+    } finally {
+      clearTimeout(quickPoll);
+    }
+  };
+
+  const handleCancelDownload = async (id: string) => {
+    const res = await fetch(`/api/models/${encodeURIComponent(id)}/download/cancel`, {
       method: 'POST',
     });
     const data = (await res.json()) as { error?: string };
     if (!res.ok) {
-      throw new Error(data.error || `Failed to download ${id}`);
+      throw new Error(data.error || `Failed to stop download for ${id}`);
     }
     await fetchTelemetry();
   };
@@ -195,14 +211,19 @@ export function OmniRunDashboard() {
   };
 
   const handleLoadModel = async (id: string) => {
-    const res = await fetch(`/api/models/${encodeURIComponent(id)}/load`, {
-      method: 'POST',
-    });
-    const data = (await res.json()) as { error?: string };
-    if (!res.ok) {
-      throw new Error(data.error || `Failed to load ${id}`);
+    const quickPoll = setTimeout(() => void fetchTelemetry(), 250);
+    try {
+      const res = await fetch(`/api/models/${encodeURIComponent(id)}/load`, {
+        method: 'POST',
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to load ${id}`);
+      }
+      await fetchTelemetry();
+    } finally {
+      clearTimeout(quickPoll);
     }
-    await fetchTelemetry();
   };
 
   const handleUnloadModel = async (id: string) => {
@@ -330,6 +351,7 @@ export function OmniRunDashboard() {
                   storage={telemetry?.storage ?? null}
                   onBrowseHf={() => setHfBrowserOpen(true)}
                   onDownloadModel={handleDownloadModel}
+                  onCancelDownload={handleCancelDownload}
                   onDeleteCache={handleDeleteCache}
                   onLoadModel={handleLoadModel}
                   onUnloadModel={handleUnloadModel}

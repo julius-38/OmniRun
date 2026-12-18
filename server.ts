@@ -4,7 +4,7 @@ import express, { type Request, type Response } from 'express';
 import next from 'next';
 import { ensureConfigExists, loadConfig, saveConfigFromYaml, saveConfigObject } from './server/config';
 import { listHuggingFaceRepoGgufFiles, searchHuggingFaceGgufRepos } from './server/hfSearch';
-import { llamaManager } from './server/llamaManager';
+import { DownloadCancelledError, llamaManager } from './server/llamaManager';
 import { scanOllamaModels } from './server/ollamaScanner';
 import { createOpenAIRouter, isCloudAvailable } from './server/router';
 import { buildTelemetryPayload } from './server/telemetry';
@@ -150,10 +150,25 @@ async function bootstrap(): Promise<void> {
       const localPath = await llamaManager.downloadHuggingFaceModel(model);
       res.json({ status: 'downloaded', modelId, localPath });
     } catch (err) {
+      if (err instanceof DownloadCancelledError) {
+        res.json({ status: 'cancelled', modelId });
+        return;
+      }
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to download model.',
       });
     }
+  });
+
+  app.post('/api/models/:id/download/cancel', (req: Request, res: Response) => {
+    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const modelId = decodeURIComponent(rawId || '');
+    if (!modelId) {
+      res.status(400).json({ error: 'Model id is required.' });
+      return;
+    }
+    const cancelled = llamaManager.cancelDownload(modelId);
+    res.json({ status: cancelled ? 'cancelled' : 'not_downloading', modelId });
   });
 
   app.delete('/api/models/:id/cache', (req: Request, res: Response) => {
@@ -184,6 +199,10 @@ async function bootstrap(): Promise<void> {
       const proc = await llamaManager.loadModel(modelId);
       res.json({ status: 'loaded', process: proc });
     } catch (err) {
+      if (err instanceof DownloadCancelledError) {
+        res.json({ status: 'cancelled', modelId });
+        return;
+      }
       res.status(llamaManager.runtimeMode === 'local' ? 500 : 400).json({
         error: err instanceof Error ? err.message : 'Failed to load model.',
       });

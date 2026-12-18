@@ -31,6 +31,7 @@ interface ModelManagerProps {
   storage: StorageBreakdown | null;
   onBrowseHf: () => void;
   onDownloadModel: (id: string) => Promise<void>;
+  onCancelDownload: (id: string) => Promise<void>;
   onDeleteCache: (id: string) => Promise<void>;
   onLoadModel: (id: string) => Promise<void>;
   onUnloadModel: (id: string) => Promise<void>;
@@ -51,12 +52,15 @@ export function ModelManager({
   storage,
   onBrowseHf,
   onDownloadModel,
+  onCancelDownload,
   onDeleteCache,
   onLoadModel,
   onUnloadModel,
   onRescanOllama,
 }: ModelManagerProps) {
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
+  const [startingDownloadIds, setStartingDownloadIds] = useState<Record<string, boolean>>({});
+  const [cancellingIds, setCancellingIds] = useState<Record<string, boolean>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [rescanning, setRescanning] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -68,12 +72,27 @@ export function ModelManager({
   const handleDownload = async (id: string) => {
     setActionError(null);
     setBusyIds((prev) => ({ ...prev, [id]: true }));
+    setStartingDownloadIds((prev) => ({ ...prev, [id]: true }));
     try {
       await onDownloadModel(id);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to download model.');
     } finally {
       setBusyIds((prev) => ({ ...prev, [id]: false }));
+      setStartingDownloadIds((prev) => ({ ...prev, [id]: false }));
+    }
+  };
+
+  const handleCancelDownload = async (id: string) => {
+    setActionError(null);
+    setCancellingIds((prev) => ({ ...prev, [id]: true }));
+    try {
+      await onCancelDownload(id);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to stop download.');
+    } finally {
+      setCancellingIds((prev) => ({ ...prev, [id]: false }));
+      setStartingDownloadIds((prev) => ({ ...prev, [id]: false }));
     }
   };
 
@@ -92,13 +111,20 @@ export function ModelManager({
 
   const handleLoad = async (id: string) => {
     setActionError(null);
+    const needsDownload = configuredModels.some((m) => m.id === id && !m.downloaded);
     setBusyIds((prev) => ({ ...prev, [id]: true }));
+    if (needsDownload) {
+      setStartingDownloadIds((prev) => ({ ...prev, [id]: true }));
+    }
     try {
       await onLoadModel(id);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to load model.');
     } finally {
       setBusyIds((prev) => ({ ...prev, [id]: false }));
+      if (needsDownload) {
+        setStartingDownloadIds((prev) => ({ ...prev, [id]: false }));
+      }
     }
   };
 
@@ -254,9 +280,12 @@ export function ModelManager({
         ) : (
           configuredModels.map((model) => {
             const isLoaded = model.status === 'loaded';
+            const isDownloading =
+              model.status === 'downloading' || Boolean(startingDownloadIds[model.id]);
+            const isCancelling = Boolean(cancellingIds[model.id]);
             const isBusy =
               Boolean(busyIds[model.id]) ||
-              model.status === 'downloading' ||
+              isDownloading ||
               model.status === 'starting';
             const totalCachedBytes =
               (model.sizeBytes ?? 0) + (model.mmprojSizeBytes ?? 0);
@@ -310,12 +339,17 @@ export function ModelManager({
                           Starting...
                         </span>
                       )}
-                      {model.status === 'downloading' && (
+                      {isDownloading && (
                         <span
                           className="font-mono text-[11px] font-medium tabular-nums whitespace-nowrap shrink-0"
                           style={{ color: 'var(--status-cloud-text)' }}
                         >
                           Downloading {model.downloadProgress}%
+                          {model.bytesDownloaded > 0
+                            ? ` (${formatSize(model.bytesDownloaded)}${
+                                model.totalBytes ? ` / ${formatSize(model.totalBytes)}` : ''
+                              })`
+                            : ''}
                         </span>
                       )}
                     </div>
@@ -330,12 +364,14 @@ export function ModelManager({
                         {model.downloaded ? formatSize(totalCachedBytes) : 'Not cached'}
                       </span>
                     </div>
-                    {model.status === 'downloading' && (
+                    {isDownloading && (
                       <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-hover)]">
                         <div
-                          className="h-full rounded-full transition-all duration-200"
+                          className={`h-full rounded-full transition-all duration-200 ${
+                            model.downloadProgress === 0 ? 'animate-pulse' : ''
+                          }`}
                           style={{
-                            width: `${model.downloadProgress}%`,
+                            width: `${Math.max(model.downloadProgress, 8)}%`,
                             backgroundColor: 'var(--status-cloud-text)',
                           }}
                         />
@@ -390,61 +426,82 @@ export function ModelManager({
                       )
                     )}
 
-                    {!model.downloaded && !isLoaded && (
+                    {isDownloading ? (
                       <button
                         type="button"
-                        onClick={() => void handleDownload(model.id)}
-                        disabled={isSandbox || isBusy}
-                        title={
-                          isSandbox
-                            ? 'Available when running locally with llama-server'
-                            : 'Pre-download GGUF to ~/.omnirun/models'
-                        }
-                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
+                        onClick={() => void handleCancelDownload(model.id)}
+                        disabled={isCancelling}
+                        title="Stop Hugging Face download and clean up partial file"
+                        aria-label={`Stop download for ${model.id}`}
+                        className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                        style={{
+                          backgroundColor: 'var(--status-err-bg)',
+                          borderColor: 'var(--status-err-border)',
+                          color: 'var(--status-err-text)',
+                        }}
                       >
-                        <Download className="h-3.5 w-3.5 shrink-0" />
-                      </button>
-                    )}
-
-                    {isLoaded ? (
-                      <button
-                        type="button"
-                        onClick={() => void handleUnload(model.id)}
-                        disabled={isBusy}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-                      >
-                        <Square
-                          className="h-3 w-3 shrink-0"
-                          style={{ color: 'var(--status-err-text)' }}
-                        />
-                        Unload
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => void handleLoad(model.id)}
-                        disabled={isSandbox || isBusy}
-                        title={
-                          isSandbox
-                            ? 'Available when running locally with llama-server'
-                            : 'Download (if needed) and start llama-server'
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent-border)] hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
-                      >
-                        {isBusy ? (
+                        {isCancelling ? (
                           <Loader2 className="h-3 w-3 animate-spin shrink-0" />
                         ) : (
-                          <Play
-                            className="h-3 w-3 shrink-0"
-                            style={{ color: 'var(--status-local-text)' }}
-                          />
+                          <Square className="h-3 w-3 shrink-0" />
                         )}
-                        {model.status === 'downloading'
-                          ? 'Downloading'
-                          : model.status === 'starting'
-                            ? 'Booting'
-                            : 'Load'}
+                        {isCancelling ? 'Stopping' : 'Stop'}
                       </button>
+                    ) : (
+                      <>
+                        {!model.downloaded && !isLoaded && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDownload(model.id)}
+                            disabled={isSandbox || isBusy}
+                            title={
+                              isSandbox
+                                ? 'Available when running locally with llama-server'
+                                : 'Pre-download GGUF to ~/.omnirun/models'
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
+                          >
+                            <Download className="h-3.5 w-3.5 shrink-0" />
+                          </button>
+                        )}
+
+                        {isLoaded ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleUnload(model.id)}
+                            disabled={isBusy}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                          >
+                            <Square
+                              className="h-3 w-3 shrink-0"
+                              style={{ color: 'var(--status-err-text)' }}
+                            />
+                            Unload
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => void handleLoad(model.id)}
+                            disabled={isSandbox || isBusy}
+                            title={
+                              isSandbox
+                                ? 'Available when running locally with llama-server'
+                                : 'Download (if needed) and start llama-server'
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent-border)] hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
+                          >
+                            {isBusy ? (
+                              <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+                            ) : (
+                              <Play
+                                className="h-3 w-3 shrink-0"
+                                style={{ color: 'var(--status-local-text)' }}
+                              />
+                            )}
+                            {model.status === 'starting' ? 'Booting' : 'Load'}
+                          </button>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>

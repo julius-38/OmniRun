@@ -45,6 +45,13 @@ interface DownloadState {
   error: string | null;
 }
 
+export class DownloadCancelledError extends Error {
+  constructor(message = 'Download stopped by user.') {
+    super(message);
+    this.name = 'DownloadCancelledError';
+  }
+}
+
 function isExecutableFile(filePath: string): boolean {
   try {
     const stat = fs.statSync(filePath);
@@ -91,6 +98,7 @@ class LlamaManager {
   private downloadStates = new Map<string, DownloadState>();
   private modelErrors = new Map<string, string>();
   private downloadPromises = new Map<string, Promise<string>>();
+  private downloadAbortControllers = new Map<string, AbortController>();
   private loadPromises = new Map<string, Promise<ActiveProcessInfo>>();
   private processLogs: ProcessLogEntry[] = [];
 
@@ -354,8 +362,13 @@ class LlamaManager {
   private async downloadHuggingFaceFile(
     modelId: string,
     repo: string,
-    filename: string
+    filename: string,
+    externalSignal?: AbortSignal
   ): Promise<string> {
+    if (externalSignal?.aborted) {
+      throw new DownloadCancelledError();
+    }
+
     fs.mkdirSync(OMNIRUN_MODELS_DIR, { recursive: true });
     const targetPath = this.getSafeFilePath(filename);
     if (fs.existsSync(targetPath)) {
@@ -365,6 +378,14 @@ class LlamaManager {
     const url = new URL(`https://huggingface.co/${repo}/resolve/main/${filename}`);
     if (url.hostname !== 'huggingface.co') {
       throw new Error('Only huggingface.co downloads are permitted.');
+    }
+
+    let ownController: AbortController | null = null;
+    let signal = externalSignal;
+    if (!signal) {
+      ownController = new AbortController();
+      signal = ownController.signal;
+      this.downloadAbortControllers.set(modelId, ownController);
     }
 
     this.appendLog(modelId, 'system', `Downloading ${repo}/${filename}...`);
@@ -380,7 +401,7 @@ class LlamaManager {
     const partPath = `${targetPath}.part`;
 
     try {
-      const res = await fetch(url.toString(), { redirect: 'follow' });
+      const res = await fetch(url.toString(), { redirect: 'follow', signal });
       if (!res.ok || !res.body) {
         throw new Error(`Hugging Face download failed (${res.status} ${res.statusText}).`);
       }
@@ -393,6 +414,7 @@ class LlamaManager {
         res.body as unknown as import('node:stream/web').ReadableStream
       );
       nodeStream.on('data', (chunk: Buffer) => {
+        if (signal.aborted) return;
         bytesDownloaded += chunk.length;
         const progress =
           totalBytes && totalBytes > 0
@@ -408,7 +430,10 @@ class LlamaManager {
       });
 
       const fileStream = fs.createWriteStream(partPath);
-      await pipeline(nodeStream, fileStream);
+      await pipeline(nodeStream, fileStream, { signal });
+      if (signal.aborted) {
+        throw new DownloadCancelledError();
+      }
       fs.renameSync(partPath, targetPath);
 
       this.downloadStates.delete(modelId);
@@ -420,6 +445,20 @@ class LlamaManager {
       } catch {
         // ignore cleanup failure
       }
+
+      const wasCancelled =
+        signal.aborted ||
+        err instanceof DownloadCancelledError ||
+        (err instanceof Error &&
+          (err.name === 'AbortError' ||
+            (err as { code?: string }).code === 'ABORT_ERR'));
+
+      if (wasCancelled) {
+        this.downloadStates.delete(modelId);
+        this.modelErrors.delete(modelId);
+        throw new DownloadCancelledError();
+      }
+
       const message = err instanceof Error ? err.message : 'Download failed.';
       this.appendLog(modelId, 'stderr', message);
       this.downloadStates.set(modelId, {
@@ -430,6 +469,10 @@ class LlamaManager {
         error: message,
       });
       throw err;
+    } finally {
+      if (ownController && this.downloadAbortControllers.get(modelId) === ownController) {
+        this.downloadAbortControllers.delete(modelId);
+      }
     }
   }
 
@@ -437,24 +480,53 @@ class LlamaManager {
     const existingPromise = this.downloadPromises.get(model.id);
     if (existingPromise) return existingPromise;
 
+    const controller = new AbortController();
+    this.downloadAbortControllers.set(model.id, controller);
+
     const promise = (async () => {
       try {
         const modelPath = await this.downloadHuggingFaceFile(
           model.id,
           model.repo,
-          model.file
+          model.file,
+          controller.signal
         );
         if (model.mmproj_file) {
-          await this.downloadHuggingFaceFile(model.id, model.repo, model.mmproj_file);
+          await this.downloadHuggingFaceFile(
+            model.id,
+            model.repo,
+            model.mmproj_file,
+            controller.signal
+          );
         }
         return modelPath;
       } finally {
+        if (this.downloadAbortControllers.get(model.id) === controller) {
+          this.downloadAbortControllers.delete(model.id);
+        }
         this.downloadPromises.delete(model.id);
       }
     })();
 
     this.downloadPromises.set(model.id, promise);
     return promise;
+  }
+
+  public cancelDownload(modelId: string): boolean {
+    const controller = this.downloadAbortControllers.get(modelId);
+    const activeDl = this.downloadStates.get(modelId);
+    if (!controller && activeDl?.status !== 'downloading') {
+      return false;
+    }
+
+    this.appendLog(modelId, 'system', 'Download stopped by user.');
+    this.downloadStates.delete(modelId);
+    this.modelErrors.delete(modelId);
+
+    if (controller && !controller.signal.aborted) {
+      controller.abort(new DownloadCancelledError());
+    }
+    return true;
   }
 
   private async waitForHealth(
@@ -644,6 +716,10 @@ class LlamaManager {
           ...(procInfo.embeddings ? { embeddings: true } : {}),
         };
       } catch (err) {
+        if (err instanceof DownloadCancelledError) {
+          this.modelErrors.delete(modelId);
+          throw err;
+        }
         const message = err instanceof Error ? err.message : 'Failed to start llama-server.';
         this.modelErrors.set(modelId, message);
         this.appendLog(modelId, 'stderr', message);
@@ -695,6 +771,9 @@ class LlamaManager {
   }
 
   public async shutdownAll(): Promise<void> {
+    for (const modelId of Array.from(this.downloadAbortControllers.keys())) {
+      this.cancelDownload(modelId);
+    }
     const procs = Array.from(this.activeProcesses.values());
     this.activeProcesses.clear();
     await Promise.all(procs.map((p) => this.terminateChild(p.process)));
