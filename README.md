@@ -6,6 +6,18 @@ It runs local GGUF models directly via **llama.cpp (`llama-server`)**, reads you
 
 ---
 
+## Demo videos — see it in action
+
+Short screen recordings of OmniRun running locally (all-local, no cloud API):
+
+| Demo | Length | What it shows |
+|------|--------|---------------|
+| [Quick test](demo/omnirun-quick-test.mp4) | ~4 sec | Quick functionality check |
+| [Usage demo](demo/omnirun-usage-demo.mp4) | ~29 sec | Using the dashboard in a normal session |
+| [Model testing](demo/omnirun-model-testing.mp4) | ~27 sec | Testing local model runs |
+
+> Tip: on GitHub, click a link and the MP4 opens with a built-in player — no download needed.
+
 ## What you need to add to your PC (checklist)
 
 | # | Component | Required? | Where to get it |
