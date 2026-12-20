@@ -588,7 +588,7 @@ export interface MergeStatusPayload {
   finishedAt: string | null;
 }
 
-export type ScratchPresetId = 'nano' | 'micro' | 'small' | 'custom';
+export type ScratchPresetId = 'nano' | 'micro' | 'small' | 'medium' | 'large' | 'xl' | 'custom';
 
 export interface ScratchCorpusInfo {
   corpusId: string;

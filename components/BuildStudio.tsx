@@ -110,6 +110,36 @@ const SCRATCH_PRESETS: Array<{
     vocabSize: 32000,
     contextLength: 512,
   },
+  {
+    id: 'medium',
+    label: 'Medium',
+    approx: '~340M · ~8GB GPU',
+    hiddenSize: 1024,
+    numHiddenLayers: 24,
+    numAttentionHeads: 16,
+    vocabSize: 32768,
+    contextLength: 1024,
+  },
+  {
+    id: 'large',
+    label: 'Large',
+    approx: '~500M · ~8GB GPU',
+    hiddenSize: 1280,
+    numHiddenLayers: 24,
+    numAttentionHeads: 20,
+    vocabSize: 32768,
+    contextLength: 1024,
+  },
+  {
+    id: 'xl',
+    label: 'XL',
+    approx: '~1.1B · 12GB+ GPU',
+    hiddenSize: 2048,
+    numHiddenLayers: 20,
+    numAttentionHeads: 16,
+    vocabSize: 32768,
+    contextLength: 1024,
+  },
 ];
 
 const SAMPLE_CORPUS_TEXT = [
