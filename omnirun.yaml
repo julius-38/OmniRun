@@ -1,6 +1,7 @@
+schema_version: 2
 routing:
   default_mode: auto
-  max_local_tokens: 4096
+  max_local_tokens: 16384
   complexity_triggers:
     - architect
     - debug
@@ -12,6 +13,15 @@ cloud:
   default_model: gemini-2.5-flash
   reasoning_model: gemini-2.5-pro
   temperature: 0.7
+runtime:
+  max_concurrent_models: 2
+  vram_reserve_mb: 1024
+  max_queue_depth: 32
+  max_concurrency_per_model: 4
+  request_timeout_ms: 120000
+  health_check_interval_ms: 15000
+  max_restarts: 3
+  auto_evict_lru: true
 models:
   local-fast:
     repo: bartowski/Llama-3.2-3B-Instruct-GGUF
@@ -25,6 +35,49 @@ models:
     n_gpu_layers: -1
     ctx_size: 8192
     system_prompt: You are an expert software engineer and systems architect.
+  glm-5.3-flash-cybersecurity-iq1_m:
+    repo: SyndicateLabs/GLM-5.3-Flash-CYBERSECURITY-GGUF
+    file: GLM-5.3-Flash-CYBER-IQ1_M-MTP.gguf
+    embeddings: true
+    n_gpu_layers: -1
+    ctx_size: 4096
+    system_prompt: You are a helpful local AI assistant.
+  tiny-llama-math-final:
+    repo: local/scratch-tiny-llama-math-final
+    file: tiny-llama-math-final.gguf
+    n_gpu_layers: -1
+    ctx_size: 2048
+    system_prompt: You are tiny-llama-math-final, a tiny language model trained from scratch locally by the user.
+  tiny-llama-nano-1:
+    repo: local/scratch-tiny-llama-nano-1
+    file: tiny-llama-nano-1.gguf
+    n_gpu_layers: -1
+    ctx_size: 2048
+    system_prompt: You are tiny-llama-nano-1, a tiny language model trained from scratch locally by the user.
+  tiny-llama-nano-2:
+    repo: local/scratch-tiny-llama-nano-2
+    file: tiny-llama-nano-2.gguf
+    n_gpu_layers: -1
+    ctx_size: 2048
+    system_prompt: You are tiny-llama-nano-2, a tiny language model trained from scratch locally by the user.
+  tiny-llama-math-rl:
+    repo: local/trained-tiny-llama-math-rl
+    file: tiny-llama-math-rl.gguf
+    n_gpu_layers: -1
+    ctx_size: 2048
+    system_prompt: You are tiny-llama-math-rl, a locally trained model.
+  tiny-llama-math-rl2:
+    repo: local/trained-tiny-llama-math-rl2
+    file: tiny-llama-math-rl2.gguf
+    n_gpu_layers: -1
+    ctx_size: 2048
+    system_prompt: You are tiny-llama-math-rl2, a locally trained model.
+  tiny-llama-nano-7:
+    repo: local/scratch-tiny-llama-nano-7
+    file: tiny-llama-nano-7.gguf
+    n_gpu_layers: -1
+    ctx_size: 2048
+    system_prompt: You are tiny-llama-nano-7, a tiny language model trained from scratch locally by the user.
 tools:
   enabled_builtins:
     - weather_time
@@ -33,9 +86,11 @@ tools:
     - rss_read
     - playwright_browse
     - home_assistant
+    - skill_read
   playwright:
     headless: true
     timeout_ms: 15000
+    executable_path: C:\Program Files\Google\Chrome\Application\chrome.exe
   rss_presets:
     - label: Hacker News
       url: https://hnrss.org/frontpage
@@ -45,4 +100,63 @@ tools:
       url: https://github.com/ggml-org/llama.cpp/releases.atom
   home_assistant:
     token_env: HOME_ASSISTANT_TOKEN
-  webhooks: []
+  webhooks:
+    - id: ask_insa
+      name: Ask INSA Brain
+      description: >-
+        Ask your local INSA fact brain (port 8900) a question and get verified facts with zero
+        hallucination. Same tool the Eyght Agent uses.
+      category: data
+      method: POST
+      url: http://localhost:8900/query
+      body_template: '{"text": "{{text}}"}'
+      parameters:
+        - name: text
+          type: string
+          required: true
+          description: The question to ask the INSA brain
+    - id: teach_insa
+      name: Teach INSA Brain
+      description: >-
+        Teach your local INSA fact brain (port 8900) a text chunk so it learns new facts. INSA
+        extracts the facts itself.
+      category: data
+      method: POST
+      url: http://localhost:8900/teach
+      body_template: '{"text": "{{text}}", "source": "omnirun", "use_glm": true}'
+      parameters:
+        - name: text
+          type: string
+          required: true
+          description: The text/facts for INSA to learn
+    - id: xerj_search
+      name: Xerj Local Search
+      description: >-
+        Search your local Xerj index (port 9200) - any code, docs or logs you indexed locally. Same
+        tool the Eyght Agent uses.
+      category: data
+      method: GET
+      url: http://localhost:9200/*/_search
+      parameters:
+        - name: q
+          type: string
+          required: true
+          description: Search query
+        - name: size
+          type: number
+          required: false
+          description: Max results (default 8)
+    - id: nyne_image
+      name: Nyne X Image
+      description: >-
+        Generate an image with your local Nyne X SDXL server (port 7864). The image server must
+        already be running (Eyght Agent starts/stops it to manage VRAM).
+      category: data
+      method: POST
+      url: http://localhost:7864/generate
+      body_template: '{"prompt": "{{prompt}}", "ckpt": "none", "steps": 8, "w": 768, "h": 512, "n": 1, "cfg": 3.0}'
+      parameters:
+        - name: prompt
+          type: string
+          required: true
+          description: Image generation prompt

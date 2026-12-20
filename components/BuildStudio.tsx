@@ -8,8 +8,10 @@ import {
   Cpu,
   FileCode2,
   FileText,
+  FolderOpen,
   GitMerge,
   Hammer,
+  Loader2,
   Play,
   Plus,
   RotateCcw,
@@ -428,6 +430,14 @@ export function BuildStudio({
   const [scratchLr, setScratchLr] = useState('0.0005');
   const [corpusDragActive, setCorpusDragActive] = useState(false);
   const [corpusUploading, setCorpusUploading] = useState(false);
+  const [corpusImportOpen, setCorpusImportOpen] = useState(false);
+  const [corpusImportLoading, setCorpusImportLoading] = useState(false);
+  const [corpusImportingPath, setCorpusImportingPath] = useState<string | null>(null);
+  const [corpusImportQuery, setCorpusImportQuery] = useState('');
+  const [corpusImportFiles, setCorpusImportFiles] = useState<
+    Array<{ path: string; name: string; folder: string; sizeBytes: number }>
+  >([]);
+  const [corpusImportRoot, setCorpusImportRoot] = useState('');
   const [scratchStarting, setScratchStarting] = useState(false);
   const [scratchStopping, setScratchStopping] = useState(false);
   const [scratchError, setScratchError] = useState<string | null>(null);
@@ -626,6 +636,56 @@ export function BuildStudio({
     setVocabSize(preset.vocabSize);
     setContextLength(preset.contextLength);
     setScratchJobName(`tiny-llama-${preset.id}`);
+  };
+
+  const handleOpenCorpusImporter = async () => {
+    setScratchError(null);
+    if (corpusImportOpen) {
+      setCorpusImportOpen(false);
+      return;
+    }
+    setCorpusImportLoading(true);
+    try {
+      const res = await authFetch('/api/build/scratch/corpora/import/list', {
+        cache: 'no-store',
+      });
+      const data = (await res.json()) as {
+        root?: string;
+        files?: typeof corpusImportFiles;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'Failed to list local datasets.');
+      setCorpusImportFiles(data.files ?? []);
+      setCorpusImportRoot(data.root ?? '');
+      setCorpusImportQuery('');
+      setCorpusImportOpen(true);
+    } catch (err) {
+      setScratchError(err instanceof Error ? err.message : 'Failed to list local datasets.');
+    } finally {
+      setCorpusImportLoading(false);
+    }
+  };
+
+  const handleCorpusImportPick = async (filePath: string) => {
+    setScratchError(null);
+    setCorpusImportingPath(filePath);
+    try {
+      const res = await authFetch('/api/build/scratch/corpora/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: filePath }),
+      });
+      const data = (await res.json()) as { corpus?: ScratchCorpusInfo; error?: string };
+      if (!res.ok || !data.corpus) {
+        throw new Error(data.error || 'Failed to import corpus.');
+      }
+      setCorpus(data.corpus);
+      setCorpusImportOpen(false);
+    } catch (err) {
+      setScratchError(err instanceof Error ? err.message : 'Failed to import corpus.');
+    } finally {
+      setCorpusImportingPath(null);
+    }
   };
 
   const uploadCorpusFile = async (file: File) => {
@@ -1258,7 +1318,88 @@ export function BuildStudio({
                   <Sparkles className="h-3 w-3 text-[var(--accent)]" />
                   Load Sample (.txt)
                 </button>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenCorpusImporter()}
+                  disabled={corpusImportLoading || scratchRunning}
+                  title="Pick a dataset from your eyght-sandbox folder"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                >
+                  <FolderOpen className="h-3 w-3 text-[var(--accent)]" />
+                  {corpusImportLoading ? 'Scanning...' : 'Pick Dataset'}
+                </button>
               </div>
+
+              {corpusImportOpen && (
+                <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-subtle)] p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[10px] text-[var(--text-muted)] truncate">
+                      {corpusImportRoot} · {corpusImportFiles.length} datasets
+                    </span>
+                    <input
+                      type="text"
+                      value={corpusImportQuery}
+                      onChange={(e) => setCorpusImportQuery(e.target.value)}
+                      placeholder="filter..."
+                      className="w-40 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                  </div>
+                  <div className="max-h-56 divide-y divide-[var(--border-subtle)] overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
+                    {corpusImportFiles.length === 0 ? (
+                      <div className="p-3 text-xs text-[var(--text-muted)]">
+                        No .jsonl / .json / .csv datasets found in {corpusImportRoot}
+                      </div>
+                    ) : (
+                      corpusImportFiles
+                        .filter(
+                          (f) =>
+                            !corpusImportQuery.trim() ||
+                            `${f.name} ${f.folder}`
+                              .toLowerCase()
+                              .includes(corpusImportQuery.toLowerCase())
+                        )
+                        .map((f) => {
+                          const isPicking = corpusImportingPath === f.path;
+                          return (
+                            <button
+                              key={f.path}
+                              type="button"
+                              onClick={() => void handleCorpusImportPick(f.path)}
+                              disabled={Boolean(corpusImportingPath)}
+                              className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left transition-colors disabled:opacity-50 ${
+                                corpus?.path?.includes(f.name)
+                                  ? 'bg-[var(--accent-soft)]'
+                                  : 'hover:bg-[var(--bg-hover)]/60'
+                              }`}
+                            >
+                              <span className="flex min-w-0 items-center gap-2">
+                                <FileText className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                                <span className="truncate font-mono text-[11px] text-[var(--text-primary)]">
+                                  {f.name}
+                                </span>
+                                <span className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                                  {f.folder}
+                                </span>
+                              </span>
+                              <span className="flex shrink-0 items-center gap-2">
+                                {isPicking && (
+                                  <Loader2 className="h-3 w-3 animate-spin text-[var(--accent)]" />
+                                )}
+                                <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                                  {(f.sizeBytes / 1024 / 1024).toFixed(1)} MB
+                                </span>
+                              </span>
+                            </button>
+                          );
+                        })
+                    )}
+                  </div>
+                  <p className="text-[10px] text-[var(--text-muted)]">
+                    Click one to convert it into the training corpus (chat rows, instruction
+                    rows and plain text all work). Reopen any time to pick another.
+                  </p>
+                </div>
+              )}
 
               <div
                 onDragOver={(e) => {

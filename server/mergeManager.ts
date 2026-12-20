@@ -15,8 +15,11 @@ import type {
 import { getConfig, saveConfigObject } from './config';
 import { llamaManager } from './llamaManager';
 
-const MERGES_DIR = path.resolve(os.homedir(), '.omnirun', 'merges');
-const OMNIRUN_MODELS_DIR = path.resolve(os.homedir(), '.omnirun', 'models');
+const OMNIRUN_DATA_DIR = process.env.OMNIRUN_DATA_DIR?.trim()
+  ? path.resolve(process.env.OMNIRUN_DATA_DIR.trim())
+  : path.resolve(os.homedir(), '.omnirun');
+const MERGES_DIR = path.join(OMNIRUN_DATA_DIR, 'merges');
+const OMNIRUN_MODELS_DIR = path.join(OMNIRUN_DATA_DIR, 'models');
 const MAX_LOG_ENTRIES = 300;
 
 function resolveWithinDir(baseDir: string, relativeName: string): string {

@@ -2,22 +2,11 @@ import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import express, { type Request, type Response } from 'express';
 import { buildReActSystemPrompt } from '../lib/reactTools';
-import type {
-  ChatContentPart,
-  ChatMessage,
-  OmniRunMeta,
-  OmniRunRagRequestOptions,
-  RagRetrievalMode,
-} from '../lib/types';
+import type { ChatContentPart, ChatMessage, OmniRunMeta } from '../lib/types';
 import { getConfig } from './config';
 import { llamaManager, QueueBackpressureError } from './llamaManager';
 import { observability } from './observability';
 import { getDiscoveredOllamaModels } from './ollamaScanner';
-import {
-  buildRagGroundedPrompt,
-  parseRagVirtualModel,
-  ragManager,
-} from './ragManager';
 import {
   type AuthenticatedContext,
   getClientIp,
@@ -74,6 +63,40 @@ function messageTextOnly(content: ChatMessage['content']): string {
     })
     .filter(Boolean)
     .join('\n');
+}
+
+function estimateMessageTokens(msg: ChatMessage): number {
+  return Math.ceil(messageTextOnly(msg.content).length / 3.6) + 4;
+}
+
+// Trim a conversation so its prompt fits: keep all system messages plus the
+// newest turns within a token budget. Always keeps at least the last message.
+function trimMessagesForContext(
+  messages: ChatMessage[],
+  nCtx: number,
+  nPrompt: number
+): ChatMessage[] {
+  let target: number;
+  if (nCtx > 0) {
+    target = Math.floor(nCtx * 0.6);
+  } else {
+    const total = messages.reduce((acc, m) => acc + estimateMessageTokens(m), 0);
+    target = Math.max(512, Math.floor((nPrompt > 0 ? nPrompt : total) / 2));
+  }
+
+  const system = messages.filter((m) => m.role === 'system');
+  const nonSystem = messages.filter((m) => m.role !== 'system');
+  const systemCost = system.reduce((acc, m) => acc + estimateMessageTokens(m), 0);
+
+  const kept: ChatMessage[] = [];
+  let cost = systemCost;
+  for (let i = nonSystem.length - 1; i >= 0; i--) {
+    const t = estimateMessageTokens(nonSystem[i]);
+    if (cost + t > target && kept.length > 0) break;
+    cost += t;
+    kept.unshift(nonSystem[i]);
+  }
+  return [...system, ...kept];
 }
 
 function estimateTokensFromMessages(messages: ChatMessage[]): number {
@@ -259,7 +282,6 @@ async function executeCloudCompletion(params: {
   reason: string;
   estPromptTokens: number;
   startTime: number;
-  ragMeta?: OmniRunMeta['rag'];
 }): Promise<void> {
   const {
     res,
@@ -272,7 +294,6 @@ async function executeCloudCompletion(params: {
     reason: initialReason,
     estPromptTokens,
     startTime,
-    ragMeta,
   } = params;
 
   const ai = getGeminiClient();
@@ -370,7 +391,6 @@ async function executeCloudCompletion(params: {
       reason: activeReason,
       latency_ms: latencyMs,
       tokens_per_sec: tokensPerSec,
-      ...(ragMeta ? { rag: ragMeta } : {}),
     };
 
     const finalChunk = {
@@ -437,7 +457,6 @@ async function executeCloudCompletion(params: {
     reason: activeReason,
     latency_ms: latencyMs,
     tokens_per_sec: tokensPerSec,
-    ...(ragMeta ? { rag: ragMeta } : {}),
   };
 
   recordTelemetry({
@@ -487,7 +506,6 @@ async function executeLocalCompletion(params: {
   reason: string;
   estPromptTokens: number;
   startTime: number;
-  ragMeta?: OmniRunMeta['rag'];
 }): Promise<void> {
   const {
     res,
@@ -501,10 +519,13 @@ async function executeLocalCompletion(params: {
     reason,
     estPromptTokens,
     startTime,
-    ragMeta,
   } = params;
 
-  const proc = await llamaManager.ensureModelReadyForInference(targetLocalModelId);
+  let workingMessages = messages;
+  let minCtx = 8192;
+  let proc = await llamaManager.ensureModelReadyForInference(targetLocalModelId, {
+    minCtx,
+  });
   const traceId =
     typeof res.getHeader('X-Request-Id') === 'string'
       ? String(res.getHeader('X-Request-Id'))
@@ -516,28 +537,91 @@ async function executeLocalCompletion(params: {
 
   const releaseSlot = await llamaManager.acquireInferenceSlot(proc.modelId);
   try {
-    const localMessages = llamaManager.buildLocalMessages(messages, proc.systemPrompt);
     const completionId = `chatcmpl-${crypto.randomUUID().slice(0, 12)}`;
     const created = Math.floor(Date.now() / 1000);
 
-    const upstreamBody: Record<string, unknown> = {
-      model: proc.modelId,
-      messages: localMessages,
-      stream,
-    };
-    if (typeof temperature === 'number') upstreamBody.temperature = temperature;
-    if (typeof maxTokens === 'number') upstreamBody.max_tokens = maxTokens;
-    if (stop && stop.length > 0) upstreamBody.stop = stop;
+    // Context-overflow recovery: llama-server returns HTTP 400 with
+    // exceed_context_size_error when the prompt does not fit. We ensure a
+    // generous context up front, and if it still overflows we trim the oldest
+    // history and escalate the model's context (reload at 2x) up to 3 attempts.
+    let localMessages = llamaManager.buildLocalMessages(workingMessages, proc.systemPrompt);
+    let upstream: globalThis.Response | null = null;
 
-    const upstream = await fetch(`http://127.0.0.1:${proc.port}/v1/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(upstreamBody),
-    });
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const upstreamBody: Record<string, unknown> = {
+        model: proc.modelId,
+        messages: localMessages,
+        stream,
+      };
+      if (typeof temperature === 'number') upstreamBody.temperature = temperature;
+      if (typeof maxTokens === 'number') upstreamBody.max_tokens = maxTokens;
+      if (stop && stop.length > 0) upstreamBody.stop = stop;
 
-    if (!upstream.ok) {
+      upstream = await fetch(`http://127.0.0.1:${proc.port}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(upstreamBody),
+      });
+
+      if (upstream.ok) break;
+
       const errText = await upstream.text();
-      throw new Error(`llama-server error (${upstream.status}): ${errText}`);
+      const isCtxOverflow =
+        upstream.status === 400 &&
+        /exceed_context_size|exceeds the available context/i.test(errText);
+
+      if (!isCtxOverflow || attempt === 3) {
+        throw new Error(`llama-server error (${upstream.status}): ${errText}`);
+      }
+
+      const nCtxMatch = /"n_ctx"\s*:\s*(\d+)/.exec(errText);
+      const nPromptMatch = /"n_prompt_tokens"\s*:\s*(\d+)/.exec(errText);
+      const nCtx = nCtxMatch ? Number(nCtxMatch[1]) : 0;
+      const nPrompt = nPromptMatch ? Number(nPromptMatch[1]) : 0;
+
+      if (
+        attempt === 2 &&
+        nCtx > 0 &&
+        nCtx < 4096
+      ) {
+        // COMPACT MODE for tiny-context models (scratch-built models train on
+        // a few hundred tokens - the full ReAct + skills system prompt can
+        // never fit): drop the system prompt and keep only the latest turn
+        // so the user still gets an answer.
+        const lastUser = [...workingMessages].reverse().find((m) => m.role === 'user');
+        const compactBudget = Math.max(200, Math.floor(nCtx * 0.6)); // tokens
+        const compactCharBudget = compactBudget * 3;
+        workingMessages = lastUser
+          ? [
+              {
+                role: 'user' as const,
+                content: messageTextOnly(lastUser.content).slice(0, compactCharBudget),
+              },
+            ]
+          : trimMessagesForContext(workingMessages, nCtx, nPrompt);
+      } else {
+        workingMessages = trimMessagesForContext(workingMessages, nCtx, nPrompt);
+      }
+      minCtx = Math.max(minCtx * 2, 16384);
+      // Force a fresh spawn: the running llama-server may have SHRUNK its
+      // effective context to fit free VRAM at load time (n_ctx 896 etc.) -
+      // the manager's recorded ctxSize cannot see that, so a plain
+      // ensure() would return the same starved process forever.
+      if (targetLocalModelId && targetLocalModelId !== 'auto') {
+        try {
+          await llamaManager.unloadModel(targetLocalModelId);
+        } catch {
+          // already stopped
+        }
+      }
+      proc = await llamaManager.ensureModelReadyForInference(targetLocalModelId, {
+        minCtx,
+      });
+      localMessages = llamaManager.buildLocalMessages(workingMessages, proc.systemPrompt);
+    }
+
+    if (!upstream) {
+      throw new Error('llama-server request failed.');
     }
 
   if (stream) {
@@ -608,7 +692,6 @@ async function executeLocalCompletion(params: {
       reason,
       latency_ms: latencyMs,
       tokens_per_sec: tokensPerSec,
-      ...(ragMeta ? { rag: ragMeta } : {}),
     };
 
     const metaChunk = {
@@ -682,7 +765,6 @@ async function executeLocalCompletion(params: {
     reason,
     latency_ms: latencyMs,
     tokens_per_sec: tokensPerSec,
-    ...(ragMeta ? { rag: ragMeta } : {}),
   };
 
   recordTelemetry({
@@ -851,26 +933,9 @@ export function createOpenAIRouter(): express.Router {
       );
     }
 
-    try {
-      for (const col of ragManager.listCollections(authCtx)) {
-        models.push({
-          id: `rag:${col.id}@auto`,
-          object: 'model',
-          created,
-          owned_by: 'omnirun-rag',
-          omnirun_engine: 'local',
-        });
-      }
-    } catch {
-      // ignore transient RAG catalog read error
-    }
-
     const filteredModels =
       authCtx && authCtx.user.role !== 'admin'
-        ? models.filter((m) => {
-            const virtual = parseRagVirtualModel(m.id);
-            return securityManager.canAccessModel(authCtx, virtual ? virtual.targetModel : m.id);
-          })
+        ? models.filter((m) => securityManager.canAccessModel(authCtx, m.id))
         : models;
 
     res.json({ object: 'list', data: filteredModels });
@@ -1156,7 +1221,6 @@ export function createOpenAIRouter(): express.Router {
       temperature?: unknown;
       max_tokens?: unknown;
       omnirun_tools?: unknown;
-      omnirun_rag?: unknown;
     };
 
     if (!Array.isArray(body?.messages) || body.messages.length === 0) {
@@ -1214,50 +1278,19 @@ export function createOpenAIRouter(): express.Router {
           (!authCtx || securityManager.canExecuteTool(authCtx, t.id))
       );
       if (activeDescriptors.length > 0) {
-        const reactPrompt = buildReActSystemPrompt(activeDescriptors, registry.rssPresets);
+        const { buildSkillsPromptSection } = await import('./skills');
+        const reactPrompt = buildReActSystemPrompt(
+          activeDescriptors,
+          registry.rssPresets,
+          buildSkillsPromptSection(40)
+        );
         messages = [{ role: 'system', content: reactPrompt }, ...rawMessages];
         reactStopSequences = ['Observation:', '\nObservation:'];
       }
     }
 
-    const rawRequestedModel =
+    const requestedModel =
       typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'auto';
-    const virtualRag = parseRagVirtualModel(rawRequestedModel);
-    const requestedModel = virtualRag ? virtualRag.targetModel : rawRequestedModel;
-
-    let ragRequest: OmniRunRagRequestOptions | null = null;
-    if (body.omnirun_rag && typeof body.omnirun_rag === 'object' && !Array.isArray(body.omnirun_rag)) {
-      const rawRag = body.omnirun_rag as Record<string, unknown>;
-      const col =
-        typeof rawRag.collection === 'string' && rawRag.collection.trim()
-          ? rawRag.collection.trim()
-          : virtualRag?.collectionId ?? '';
-      if (col) {
-        const rawMode = rawRag.mode;
-        const mode: RagRetrievalMode =
-          rawMode === 'bm25' || rawMode === 'dense' || rawMode === 'hybrid'
-            ? rawMode
-            : 'hybrid';
-        ragRequest = {
-          collection: col,
-          top_k: typeof rawRag.top_k === 'number' ? rawRag.top_k : 5,
-          mode,
-          min_score: typeof rawRag.min_score === 'number' ? rawRag.min_score : 0,
-          include_citations: rawRag.include_citations !== false,
-          max_context_tokens:
-            typeof rawRag.max_context_tokens === 'number' ? rawRag.max_context_tokens : 2800,
-        };
-      }
-    } else if (virtualRag) {
-      ragRequest = {
-        collection: virtualRag.collectionId,
-        top_k: 5,
-        mode: 'hybrid',
-        include_citations: true,
-        max_context_tokens: 2800,
-      };
-    }
-
     const stream = Boolean(body.stream);
     const config = getConfig();
     const cloudReady = isCloudAvailable();
@@ -1311,70 +1344,9 @@ export function createOpenAIRouter(): express.Router {
       maxTokens = gate.effectiveMaxTokens;
     }
 
-    let ragMeta: OmniRunMeta['rag'] | undefined;
-    if (ragRequest) {
-      const traceId =
-        typeof res.getHeader('X-Request-Id') === 'string'
-          ? String(res.getHeader('X-Request-Id'))
-          : undefined;
-      const ragSpan = observability.startSpan('rag.retrieve', 'router', traceId, {
-        collection: ragRequest.collection,
-        mode: ragRequest.mode ?? 'hybrid',
-      });
-      try {
-        const lastUser = [...rawMessages].reverse().find((m) => m.role === 'user');
-        const userQuery = lastUser ? messageTextOnly(lastUser.content).trim() : '';
-        const queryRes = await ragManager.queryCollection({
-          collectionId: ragRequest.collection,
-          query: userQuery,
-          topK: ragRequest.top_k,
-          mode: ragRequest.mode,
-          minScore: ragRequest.min_score,
-          actor: authCtx,
-        });
-        if (queryRes.hits.length > 0) {
-          const groundedBlock = buildRagGroundedPrompt(
-            queryRes.collectionId,
-            queryRes.hits,
-            ragRequest.max_context_tokens
-          );
-          if (groundedBlock) {
-            messages = [{ role: 'system', content: groundedBlock }, ...messages];
-          }
-        }
-        ragMeta = {
-          collection: queryRes.collectionId,
-          mode: queryRes.mode,
-          embeddingBackend: queryRes.embeddingBackend,
-          retrievedChunks: queryRes.hits.length,
-          latencyMs: queryRes.latencyMs,
-          citations: ragRequest.include_citations === false ? [] : queryRes.citations,
-        };
-        ragSpan.end('ok', {
-          hits: queryRes.hits.length,
-          backend: queryRes.embeddingBackend,
-        });
-      } catch (ragErr) {
-        ragSpan.end('error');
-        const msg = ragErr instanceof Error ? ragErr.message : 'Knowledge retrieval failed.';
-        const status = msg.includes('Access denied')
-          ? 403
-          : msg.includes('not found')
-            ? 404
-            : 400;
-        res.status(status).json({
-          error: {
-            message: msg,
-            type: status === 403 ? 'permission_denied' : 'rag_retrieval_error',
-          },
-        });
-        return;
-      }
-    }
-
     const estPromptTokens = estimateTokensFromMessages(messages);
     const matchedTrigger = findMatchedComplexityTrigger(
-      rawMessages,
+      messages,
       config.routing.complexity_triggers
     );
 
@@ -1453,7 +1425,6 @@ export function createOpenAIRouter(): express.Router {
           reason,
           estPromptTokens,
           startTime,
-          ragMeta,
         });
         return;
       }
@@ -1474,7 +1445,6 @@ export function createOpenAIRouter(): express.Router {
           reason: 'Explicit cloud selection',
           estPromptTokens,
           startTime,
-          ragMeta,
         });
         return;
       }
@@ -1495,11 +1465,14 @@ export function createOpenAIRouter(): express.Router {
             reason,
             estPromptTokens,
             startTime,
-            ragMeta,
           });
         } catch (localErr) {
           const errMsg = localErr instanceof Error ? localErr.message : 'Local inference failed.';
-          if (config.routing.fallback_on_local_error && llamaManager.runtimeMode === 'local') {
+          if (
+            config.routing.fallback_on_local_error &&
+            isCloudAvailable() &&
+            llamaManager.runtimeMode === 'local'
+          ) {
             await executeCloudCompletion({
               res,
               model: config.cloud.default_model,
@@ -1510,7 +1483,6 @@ export function createOpenAIRouter(): express.Router {
               reason: `Cloud fallback after local error (${requestedModel})`,
               estPromptTokens,
               startTime,
-              ragMeta,
             });
             return;
           }
@@ -1544,13 +1516,15 @@ export function createOpenAIRouter(): express.Router {
           reason,
           estPromptTokens,
           startTime,
-          ragMeta,
         });
         return;
       }
 
       if (config.routing.default_mode === 'auto') {
-        if (estPromptTokens > config.routing.max_local_tokens) {
+        // Cloud routing only when a cloud key is actually configured - in a
+        // 100% local setup a long prompt must stay local (the local path
+        // now loads with a larger context and trims on overflow).
+        if (isCloudAvailable() && estPromptTokens > config.routing.max_local_tokens) {
           await executeCloudCompletion({
             res,
             model: config.cloud.default_model,
@@ -1561,12 +1535,11 @@ export function createOpenAIRouter(): express.Router {
             reason: `Prompt budget exceeded (${estPromptTokens} > ${config.routing.max_local_tokens} tok)`,
             estPromptTokens,
             startTime,
-            ragMeta,
           });
           return;
         }
 
-        if (matchedTrigger) {
+        if (isCloudAvailable() && matchedTrigger) {
           await executeCloudCompletion({
             res,
             model: config.cloud.reasoning_model,
@@ -1578,7 +1551,6 @@ export function createOpenAIRouter(): express.Router {
             reason: `Complexity trigger matched: "${matchedTrigger}"`,
             estPromptTokens,
             startTime,
-            ragMeta,
           });
           return;
         }
@@ -1600,7 +1572,6 @@ export function createOpenAIRouter(): express.Router {
               : `Under local token budget (${estPromptTokens} <= ${config.routing.max_local_tokens} tok)`,
           estPromptTokens,
           startTime,
-          ragMeta,
         });
       } catch (localErr) {
         if (config.routing.fallback_on_local_error) {
@@ -1618,7 +1589,6 @@ export function createOpenAIRouter(): express.Router {
             reason: fallbackReason,
             estPromptTokens,
             startTime,
-            ragMeta,
           });
           return;
         }

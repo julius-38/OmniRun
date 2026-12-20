@@ -22,6 +22,7 @@ import torch
 from datasets import load_dataset
 from peft import LoraConfig, PeftModel, prepare_model_for_kbit_training
 from transformers import (
+    AutoConfig,
     AutoModelForCausalLM,
     AutoTokenizer,
     BitsAndBytesConfig,
@@ -246,6 +247,20 @@ def run_training(config_path: Path) -> None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
 
+    # Tiny models (e.g. scratch-built 15M models) must not be 4-bit
+    # quantized - bitsandbytes fails or corrupts them. Skip NF4 below ~100M.
+    try:
+        _model_cfg = AutoConfig.from_pretrained(base_model_id)
+        _approx_params = (
+            getattr(_model_cfg, "vocab_size", 0) * getattr(_model_cfg, "hidden_size", 0)
+            + getattr(_model_cfg, "num_hidden_layers", 0)
+            * getattr(_model_cfg, "hidden_size", 0)
+            * 13
+        )
+    except Exception:
+        _approx_params = 1_000_000_000
+    use_bnb = torch.cuda.is_available() and _approx_params >= 100_000_000
+
     bnb_config = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
@@ -267,7 +282,7 @@ def run_training(config_path: Path) -> None:
         )
         model = AutoLigerKernelForCausalLM.from_pretrained(
             base_model_id,
-            quantization_config=bnb_config,
+            quantization_config=bnb_config if use_bnb else None,
             torch_dtype=compute_dtype,
             device_map="auto" if use_cuda else None,
         )
@@ -281,12 +296,12 @@ def run_training(config_path: Path) -> None:
             emit_status("loading_model", "Loading 4-bit NF4 model with AutoModelForCausalLM...")
         model = AutoModelForCausalLM.from_pretrained(
             base_model_id,
-            quantization_config=bnb_config if use_cuda else None,
+            quantization_config=bnb_config if use_bnb else None,
             torch_dtype=compute_dtype,
             device_map="auto" if use_cuda else None,
         )
 
-    if use_cuda:
+    if use_bnb:
         model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
     model.config.use_cache = False
 
@@ -398,10 +413,17 @@ def run_training(config_path: Path) -> None:
                     "converting_gguf",
                     f"Converting merged weights to GGUF via {convert_script.name}...",
                 )
+                # OmniRun's wrapper: falls back to the standard ByteLevel
+                # pre-tokenizer for custom-trained BPE vocabs (scratch models).
+                wrapper_script = Path(__file__).resolve().parent / "convert_to_gguf.py"
+                convert_env = {
+                    **os.environ,
+                    "OMNIRUN_LLAMA_CPP_DIR": str(convert_script.parent),
+                }
                 subprocess.run(
                     [
                         sys.executable,
-                        str(convert_script),
+                        str(wrapper_script),
                         str(output_dir),
                         "--outfile",
                         str(candidate_gguf),
@@ -409,6 +431,7 @@ def run_training(config_path: Path) -> None:
                         gguf_quant,
                     ],
                     check=True,
+                    env=convert_env,
                 )
                 gguf_path = str(candidate_gguf)
             else:

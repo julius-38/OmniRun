@@ -29,12 +29,12 @@ import type {
 } from '@/lib/types';
 import { AuthGate } from './AuthGate';
 import { BenchmarkStudio } from './BenchmarkStudio';
+import { AgentBuildStudio } from './AgentBuildStudio';
 import { BuildStudio } from './BuildStudio';
 import { ChatTester } from './ChatTester';
 import { HardwareCards } from './HardwareCards';
 import { type ActiveTab, HeaderBar } from './HeaderBar';
 import { HfModelBrowser } from './HfModelBrowser';
-import { KnowledgeStudio } from './KnowledgeStudio';
 import { ModelManager } from './ModelManager';
 import { OpsStudio } from './OpsStudio';
 import { ProcessLogs } from './ProcessLogs';
@@ -44,34 +44,23 @@ import { ToolsPanel } from './ToolsPanel';
 import { TrainStudio } from './TrainStudio';
 import { YamlConfigEditor } from './YamlConfigEditor';
 
-interface OmniRunDashboardProps {
-  initialAuthStatus?: AuthStatusPayload | null;
-}
-
-export function OmniRunDashboard({ initialAuthStatus = null }: OmniRunDashboardProps) {
-  const [setupRequired, setSetupRequired] = useState(
-    initialAuthStatus?.setupRequired ?? false
-  );
-  const [currentUser, setCurrentUser] = useState<SecurityUserView | null>(
-    initialAuthStatus?.user ?? null
-  );
-  const [networkPosture, setNetworkPosture] = useState<NetworkPostureInfo>(
-    initialAuthStatus?.network ?? {
-      host: '127.0.0.1',
-      port: 3000,
-      isLoopbackOnly: true,
-      authEnforced: true,
-      adminPasswordEnvOverride: false,
-      masterKeySource: 'local-keyfile',
-    }
-  );
-  const [securityPolicy, setSecurityPolicy] = useState<SecurityPolicyConfig>(
-    initialAuthStatus?.policy ?? {
-      corsAllowedOrigins: [],
-      requireAuthOnLoopback: true,
-      defaultLimits: { rpm: 60, maxTokensPerRequest: 4096, dailyTokenQuota: 250000 },
-    }
-  );
+export function OmniRunDashboard() {
+  const [authReady, setAuthReady] = useState(false);
+  const [setupRequired, setSetupRequired] = useState(false);
+  const [currentUser, setCurrentUser] = useState<SecurityUserView | null>(null);
+  const [networkPosture, setNetworkPosture] = useState<NetworkPostureInfo>({
+    host: '127.0.0.1',
+    port: 3000,
+    isLoopbackOnly: true,
+    authEnforced: true,
+    adminPasswordEnvOverride: false,
+    masterKeySource: 'local-keyfile',
+  });
+  const [securityPolicy, setSecurityPolicy] = useState<SecurityPolicyConfig>({
+    corsAllowedOrigins: [],
+    requireAuthOnLoopback: true,
+    defaultLimits: { rpm: 60, maxTokensPerRequest: 4096, dailyTokenQuota: 250000 },
+  });
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
   const [telemetry, setTelemetry] = useState<TelemetryPayload | null>(null);
@@ -181,34 +170,25 @@ export function OmniRunDashboard({ initialAuthStatus = null }: OmniRunDashboardP
 
   const refreshAuthStatus = useCallback(async () => {
     try {
-      const res = await authFetch('/api/auth/status', {
-        cache: 'no-store',
-        signal: AbortSignal.timeout(5000),
-      });
+      const res = await authFetch('/api/auth/status', { cache: 'no-store' });
       if (!res.ok) return;
       const data = (await res.json()) as AuthStatusPayload;
       setSetupRequired(data.setupRequired);
       setCurrentUser(data.user);
       setNetworkPosture(data.network);
       setSecurityPolicy(data.policy);
-    } catch {
-      // Keep current state cleanly if background status sync times out
+    } finally {
+      setAuthReady(true);
     }
   }, []);
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      void refreshAuthStatus();
-    }, 0);
-    const unsub = onUnauthorized(() => {
+    void refreshAuthStatus();
+    return onUnauthorized(() => {
       setCurrentUser(null);
       setTelemetry(null);
       void refreshAuthStatus();
     });
-    return () => {
-      clearTimeout(timer);
-      unsub();
-    };
   }, [refreshAuthStatus]);
 
   const handleSignOut = useCallback(async () => {
@@ -226,7 +206,7 @@ export function OmniRunDashboard({ initialAuthStatus = null }: OmniRunDashboardP
   }, [refreshAuthStatus]);
 
   const canAccessWorkspace =
-    Boolean(currentUser) || (!networkPosture.authEnforced && !setupRequired);
+    authReady && (Boolean(currentUser) || !networkPosture.authEnforced);
 
   const fetchToolsRegistry = useCallback(async () => {
     if (!canAccessWorkspace) return;
@@ -379,6 +359,14 @@ export function OmniRunDashboard({ initialAuthStatus = null }: OmniRunDashboardP
     ...(telemetry?.ollamaModels.map((m) => m.id) ?? []),
   ];
 
+  if (!authReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-secondary)] text-xs">
+        Checking OmniRun security posture...
+      </div>
+    );
+  }
+
   if (!canAccessWorkspace) {
     return (
       <AuthGate
@@ -514,19 +502,6 @@ export function OmniRunDashboard({ initialAuthStatus = null }: OmniRunDashboardP
               </aside>
             )}
           </motion.div>
-        ) : activeTab === 'knowledge' ? (
-          <motion.div
-            key="knowledge"
-            initial={{ opacity: 0, y: 4 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
-          >
-            <KnowledgeStudio
-              currentUser={currentUser}
-              configuredModels={telemetry?.configuredModels ?? []}
-              ollamaModels={telemetry?.ollamaModels ?? []}
-            />
-          </motion.div>
         ) : activeTab === 'benchmark' ? (
           <motion.div
             key="benchmark"
@@ -568,6 +543,16 @@ export function OmniRunDashboard({ initialAuthStatus = null }: OmniRunDashboardP
               hardwareProfile={telemetry?.hardwareProfile ?? null}
               onModelRegistered={fetchTelemetry}
             />
+          </motion.div>
+        ) : activeTab === 'agent' ? (
+          <motion.div
+            key="agent"
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+            className="mx-auto w-full max-w-[1680px]"
+          >
+            <AgentBuildStudio runtimeMode={runtimeMode} />
           </motion.div>
         ) : activeTab === 'ops' ? (
           <motion.div

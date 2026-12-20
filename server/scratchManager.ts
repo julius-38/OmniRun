@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
+import readline from 'node:readline';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
@@ -16,12 +17,16 @@ import type {
   TrainLogEntry,
 } from '../lib/types';
 import { llamaManager } from './llamaManager';
+import { getConfig, saveConfigObject } from './config';
 
 const execFileAsync = promisify(execFile);
 
-const SCRATCH_CORPORA_DIR = path.resolve(os.homedir(), '.omnirun', 'scratch-corpora');
-const SCRATCH_JOBS_DIR = path.resolve(os.homedir(), '.omnirun', 'scratch-jobs');
-const SCRATCH_MODELS_DIR = path.resolve(os.homedir(), '.omnirun', 'scratch');
+const OMNIRUN_DATA_DIR = process.env.OMNIRUN_DATA_DIR?.trim()
+  ? path.resolve(process.env.OMNIRUN_DATA_DIR.trim())
+  : path.resolve(os.homedir(), '.omnirun');
+const SCRATCH_CORPORA_DIR = path.join(OMNIRUN_DATA_DIR, 'scratch-corpora');
+const SCRATCH_JOBS_DIR = path.join(OMNIRUN_DATA_DIR, 'scratch-jobs');
+const SCRATCH_MODELS_DIR = path.join(OMNIRUN_DATA_DIR, 'scratch');
 const SCRATCH_SCRIPT_PATH = path.resolve(process.cwd(), 'trainer', 'scratch_train.py');
 const MAX_CORPUS_BYTES = 25 * 1024 * 1024;
 const MAX_LOG_ENTRIES = 300;
@@ -85,6 +90,8 @@ class ScratchManager {
   private jobJsonPath: string | null = null;
   private cliCommand: string | null = null;
   private outputDir: string | null = null;
+  private ggufPath: string | null = null;
+  private registeredModelId: string | null = null;
   private paramCount: number | null = null;
   private metrics: ScratchMetricPoint[] = [];
   private logs: TrainLogEntry[] = [];
@@ -109,6 +116,8 @@ class ScratchManager {
       jobJsonPath: this.jobJsonPath,
       cliCommand: this.cliCommand,
       outputDir: this.outputDir,
+      ggufPath: this.ggufPath,
+      registeredModelId: this.registeredModelId,
       paramCount: this.paramCount,
       corpus: this.latestCorpus,
       metrics: [...this.metrics],
@@ -158,6 +167,111 @@ class ScratchManager {
   private pushMetric(point: ScratchMetricPoint): void {
     this.metrics.push(point);
     this.emitter.emit('metric', point);
+  }
+
+  // Import a dataset straight from the local folder (e.g. eyght-sandbox)
+  // and convert it into a plain-text training corpus for scratch training.
+  // Handles chat "messages" rows, alpaca instruction/output rows, and plain
+  // "text" rows - same shapes the Train Studio accepts.
+  public async importLocalCorpus(params: {
+    absPath: string;
+  }): Promise<ScratchCorpusInfo> {
+    const root = process.env.OMNIRUN_LOCAL_DATASET_DIR?.trim()
+      ? path.resolve(process.env.OMNIRUN_LOCAL_DATASET_DIR.trim())
+      : path.resolve('D:\\', 'eyght-sandbox');
+    const abs = path.resolve(params.absPath);
+    if (!abs.toLowerCase().startsWith(root.toLowerCase() + path.sep)) {
+      throw new Error(`Dataset path must be inside ${root}.`);
+    }
+    const ext = path.extname(abs).toLowerCase();
+    if (!['.jsonl', '.json', '.csv', '.txt'].includes(ext)) {
+      throw new Error('Only .jsonl / .json / .csv / .txt files can be imported.');
+    }
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      throw new Error(`Dataset file not found: ${abs}`);
+    }
+    const sizeBytes = fs.statSync(abs).size;
+    if (sizeBytes > 2 * 1024 * 1024 * 1024) {
+      throw new Error('Dataset exceeds the 2 GB import limit.');
+    }
+
+    // Build the corpus text by streaming the file line by line.
+    const parts: string[] = [];
+    let lineIdx = 0;
+    let usedRows = 0;
+    let truncated = false;
+    const readStream = fs.createReadStream(abs, {
+      encoding: 'utf8',
+      highWaterMark: 1024 * 512,
+    });
+    const rl = readline.createInterface({ input: readStream });
+
+    const rowToText = (obj: Record<string, unknown>): string | null => {
+      if (Array.isArray(obj.messages)) {
+        const turns = (obj.messages as Array<{ role?: unknown; content?: unknown }>)
+          .map((m) => {
+            const role =
+              typeof m.role === 'string' && m.role.trim() ? m.role.trim().toLowerCase() : 'user';
+            const content =
+              typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '');
+            if (role === 'assistant') return `Assistant: ${content}`;
+            if (role === 'system') return content;
+            return `User: ${content}`;
+          })
+          .filter(Boolean);
+        return turns.join('\n');
+      }
+      if (typeof obj.instruction === 'string' && obj.instruction.trim()) {
+        const inputTxt = typeof obj.input === 'string' && obj.input.trim() ? `\nInput: ${obj.input}` : '';
+        const outputTxt = typeof obj.output === 'string' ? `\nAnswer: ${obj.output}` : '';
+        return `Question: ${obj.instruction}${inputTxt}${outputTxt}`;
+      }
+      if (typeof obj.text === 'string' && obj.text.trim()) {
+        return obj.text;
+      }
+      return null;
+    };
+
+    let totalChars = 0;
+    for await (const rawLine of rl) {
+      lineIdx += 1;
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (totalChars > 20 * 1024 * 1024) {
+        truncated = true;
+        break;
+      }
+      try {
+        const parsed = JSON.parse(line) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const text = rowToText(parsed as Record<string, unknown>);
+          if (text && text.trim()) {
+            parts.push(text);
+            usedRows += 1;
+            totalChars += text.length;
+          }
+        }
+      } catch {
+        // not a JSON row - use the raw line as corpus text
+        parts.push(line);
+        usedRows += 1;
+        totalChars += line.length;
+      }
+    }
+
+    if (usedRows === 0) {
+      throw new Error('No usable training rows found in that dataset.');
+    }
+
+    let content = parts.join('\n\n');
+    if (truncated) {
+      content += '\n\n[corpus truncated at 20 MB]';
+    }
+
+    return this.uploadCorpus({
+      filename: `${path.basename(abs, path.extname(abs))}.txt`,
+      content,
+    });
   }
 
   public uploadCorpus(params: { filename: string; content: string }): ScratchCorpusInfo {
@@ -240,7 +354,9 @@ class ScratchManager {
     for (const bin of candidates) {
       try {
         await execFileAsync(bin, ['-c', 'import torch, transformers, tokenizers'], {
-          timeout: 4000,
+          // torch cold-import on Windows takes 5-10s - a tight timeout here
+          // falsely falls back to the Cloud Sandbox simulation.
+          timeout: 30_000,
         });
         return {
           available: true,
@@ -367,7 +483,7 @@ class ScratchManager {
     if (envCheck.available && envCheck.pythonBin && fs.existsSync(SCRATCH_SCRIPT_PATH)) {
       this.mode = 'local-python';
       this.emitStatus();
-      this.spawnPythonWorker(envCheck.pythonBin, jobJsonPath);
+      this.spawnPythonWorker(envCheck.pythonBin, jobJsonPath, jobName);
     } else {
       this.mode = 'cloud-sandbox-sim';
       this.emitStatus();
@@ -378,7 +494,7 @@ class ScratchManager {
     return this.getStatusPayload();
   }
 
-  private spawnPythonWorker(pythonBin: string, jobJsonPath: string): void {
+  private spawnPythonWorker(pythonBin: string, jobJsonPath: string, jobName: string): void {
     this.appendLog(
       'system',
       `Spawning ${pythonBin} trainer/scratch_train.py --config ${jobJsonPath}`
@@ -476,6 +592,9 @@ class ScratchManager {
       } else if (code === 0) {
         this.status = 'completed';
         this.stage = 'Completed';
+        // AUTO-ADD: convert the finished model to GGUF and register it in
+        // omnirun.yaml so it appears in the Model Manager + chat instantly.
+        void this.autoRegisterScratchModel(jobName);
       } else {
         this.status = 'error';
         this.stage = 'Failed';
@@ -487,6 +606,115 @@ class ScratchManager {
       }
       this.emitStatus();
     });
+  }
+
+  // Convert the finished HF model dir to GGUF with llama.cpp's
+  // convert_hf_to_gguf.py and register it as a usable OmniRun model.
+  private async autoRegisterScratchModel(jobName: string): Promise<void> {
+    const outputDir = this.outputDir;
+    if (!outputDir || !fs.existsSync(path.join(outputDir, 'config.json'))) {
+      this.appendLog('stderr', 'Auto-register skipped: model output missing.');
+      return;
+    }
+
+    this.stage = 'Exporting GGUF';
+    this.appendLog('system', 'Converting the trained model to GGUF...');
+    this.emitStatus();
+
+    try {
+      // find llama.cpp + use OmniRun's converter wrapper (falls back to the
+      // standard ByteLevel pre-tokenizer for custom-trained BPE vocabs)
+      let converter: string | null = null;
+      let probeDir = llamaManager.llamaServerPath
+        ? path.dirname(path.resolve(llamaManager.llamaServerPath))
+        : null;
+      for (let i = 0; probeDir && i < 6; i++) {
+        if (fs.existsSync(path.join(probeDir, 'convert_hf_to_gguf.py'))) {
+          converter = path.join(probeDir, 'convert_hf_to_gguf.py');
+          break;
+        }
+        const parent = path.dirname(probeDir);
+        if (parent === probeDir) break;
+        probeDir = parent;
+      }
+      const pythonBin =
+        process.env.OMNIRUN_PYTHON_BIN?.trim() || 'python';
+      if (!converter) {
+        throw new Error('convert_hf_to_gguf.py not found near llama-server.');
+      }
+      const wrapper = path.resolve(process.cwd(), 'trainer', 'convert_to_gguf.py');
+      process.env.OMNIRUN_LLAMA_CPP_DIR = path.dirname(converter);
+
+      fs.mkdirSync(path.join(OMNIRUN_DATA_DIR, 'models'), { recursive: true });
+      const ggufPath = path.join(OMNIRUN_DATA_DIR, 'models', `${jobName}.gguf`);
+
+      await new Promise<void>((resolve, reject) => {
+        const conv = spawn(
+          pythonBin,
+          [
+            wrapper,
+            outputDir,
+            '--outfile',
+            ggufPath,
+            '--outtype',
+            'f16',
+          ],
+          { stdio: ['ignore', 'pipe', 'pipe'] }
+        );
+        let errTail = '';
+        conv.stdout?.on('data', (c: Buffer) => {
+          const t = c.toString('utf8').trim();
+          if (t) this.appendLog('stdout', t.slice(0, 400));
+        });
+        conv.stderr?.on('data', (c: Buffer) => {
+          const t = c.toString('utf8').trim();
+          if (t) {
+            errTail = `${errTail}${t}`.slice(-600);
+            this.appendLog('stderr', t.slice(0, 400));
+          }
+        });
+        conv.once('error', (err) => reject(err));
+        conv.once('exit', (convCode) => {
+          if (convCode === 0) resolve();
+          else reject(new Error(`GGUF conversion failed (code ${convCode}): ${errTail.slice(-300)}`));
+        });
+      });
+
+      // register the model in omnirun.yaml (same local/ pattern the merge
+      // studio uses) so it shows up in Model Manager, chat and Agent Build
+      const config = getConfig();
+      const modelId = jobName;
+      const nextModels = [
+        ...config.models.filter((m) => m.id !== modelId),
+        {
+          id: modelId,
+          repo: `local/scratch-${jobName}`,
+          file: `${jobName}.gguf`,
+          n_gpu_layers: -1,
+          ctx_size: 2048,
+          system_prompt: `You are ${jobName}, a tiny language model trained from scratch locally by the user.`,
+        },
+      ];
+      saveConfigObject({ ...config, models: nextModels });
+
+      this.ggufPath = ggufPath;
+      this.registeredModelId = modelId;
+      this.stage = 'Completed';
+      this.appendLog(
+        'system',
+        `Auto-added "${modelId}" as a GGUF model - it is now in the Model Manager and ready to Load/chat.`
+      );
+      this.emitStatus();
+    } catch (err) {
+      this.stage = 'Completed';
+      this.appendLog(
+        'stderr',
+        `Auto-add failed (the trained model is still saved at ${outputDir}): ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+      this.emitStatus();
+    }
   }
 
   private buildProgressiveSample(progress: number, corpusPreview: string): string {

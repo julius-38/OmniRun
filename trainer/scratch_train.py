@@ -45,13 +45,18 @@ def resolve_output_dir(job_name: str, explicit_dir: str | None) -> Path:
 def train_bpe_tokenizer(corpus_path: Path, vocab_size: int, output_dir: Path) -> PreTrainedTokenizerFast:
     emit_status("tokenizer", f"Training custom BPE tokenizer (vocab_size={vocab_size}) on {corpus_path.name}...")
     tokenizer = Tokenizer(models.BPE(unk_token="<unk>"))
-    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=True)
     tokenizer.decoder = decoders.ByteLevel()
 
     trainer = trainers.BpeTrainer(
         vocab_size=vocab_size,
         min_frequency=2,
         special_tokens=["<pad>", "<bos>", "<eos>", "<unk>"],
+        # Seed the standard 256 byte-level tokens at the start of the vocab
+        # (the GPT-2 / Llama pattern) so llama.cpp's convert_hf_to_gguf.py
+        # recognizes the BPE pre-tokenizer instead of raising
+        # "BPE pre-tokenizer was not recognized".
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
     )
     tokenizer.train([str(corpus_path)], trainer=trainer)
 
@@ -239,6 +244,17 @@ def run_scratch_training(config_path: Path) -> None:
     emit_status("saving", f"Saving Hugging Face Llama model and tokenizer to {output_dir}...")
     model.save_pretrained(str(output_dir), safe_serialization=True)
     hf_tokenizer.save_pretrained(str(output_dir))
+
+    # Declare the tokenizer as Llama BPE so llama.cpp's convert_hf_to_gguf.py
+    # recognizes it (a plain PreTrainedTokenizerFast class name makes the
+    # converter fall back to looking for a sentencepiece tokenizer.model).
+    tc_path = Path(output_dir) / "tokenizer_config.json"
+    try:
+        tc = json.loads(tc_path.read_text(encoding="utf-8")) if tc_path.exists() else {}
+        tc["tokenizer_class"] = "LlamaTokenizerFast"
+        tc_path.write_text(json.dumps(tc, indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
     emit_json(
         {

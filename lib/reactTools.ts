@@ -15,7 +15,8 @@ export type ParsedReActTurn =
 
 export function buildReActSystemPrompt(
   tools: OpenToolDescriptor[],
-  rssPresets: RssPreset[] = []
+  rssPresets: RssPreset[] = [],
+  skillsSection = ''
 ): string {
   if (tools.length === 0) return '';
 
@@ -42,6 +43,7 @@ export function buildReActSystemPrompt(
   return [
     'You have access to OmniRun Open Tools for real-time data, web browsing, and physical/smart-home tasks.',
     'Every tool invocation is reviewed and confirmed by the user before running.',
+    skillsSection ? `${skillsSection}\n` : '',
     '',
     'Available Tools:',
     toolLines.join('\n\n'),

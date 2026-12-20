@@ -13,9 +13,11 @@ import {
   FileSpreadsheet,
   FileText,
   FlaskConical,
+  FolderOpen,
   FolderOutput,
   HardDrive,
   Layers,
+  Loader2,
   Play,
   RotateCcw,
   Sliders,
@@ -290,8 +292,21 @@ export function TrainStudio({
   const [allowFullMergeOverride, setAllowFullMergeOverride] = useState<boolean | null>(null);
   const [convertToGguf, setConvertToGguf] = useState(true);
 
+  const [trainMode, setTrainMode] = useState<'sft' | 'grpo'>('sft');
+  const [localModels, setLocalModels] = useState<
+    Array<{ id: string; path: string; paramsApprox: string | null }>
+  >([]);
   const [dragActive, setDragActive] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importLoading, setImportLoading] = useState(false);
+  const [importingPath, setImportingPath] = useState<string | null>(null);
+  const [importQuery, setImportQuery] = useState('');
+  const [importChecked, setImportChecked] = useState<Set<string>>(new Set());
+  const [importFiles, setImportFiles] = useState<
+    Array<{ path: string; name: string; folder: string; sizeBytes: number }>
+  >([]);
+  const [importRoot, setImportRoot] = useState('');
   const [starting, setStarting] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -343,6 +358,21 @@ export function TrainStudio({
   useEffect(() => {
     onModelTrainedRef.current = onModelTrained;
   }, [onModelTrained]);
+
+  // local scratch-trained models (from the Build tab) as base-model options
+  useEffect(() => {
+    void (async () => {
+      try {
+        const res = await authFetch('/api/train/local-models', { cache: 'no-store' });
+        const data = (await res.json()) as {
+          models?: Array<{ id: string; path: string; paramsApprox: string | null }>;
+        };
+        if (res.ok) setLocalModels(data.models ?? []);
+      } catch {
+        // ignore
+      }
+    })();
+  }, []);
 
   const applySnapshot = useCallback((payload: TrainStatusPayload) => {
     const previous = prevStatusRef.current;
@@ -438,6 +468,57 @@ export function TrainStudio({
     }
   };
 
+  const handleOpenImporter = async () => {
+    setActionError(null);
+    if (importOpen) {
+      setImportOpen(false);
+      return;
+    }
+    setImportLoading(true);
+    try {
+      const res = await authFetch('/api/train/datasets/import/list', { cache: 'no-store' });
+      const data = (await res.json()) as {
+        root?: string;
+        files?: typeof importFiles;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'Failed to list local datasets.');
+      setImportFiles(data.files ?? []);
+      setImportRoot(data.root ?? '');
+      setImportQuery('');
+      setImportOpen(true);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to list local datasets.');
+    } finally {
+      setImportLoading(false);
+    }
+  };
+
+  const handleImportPick = async (paths: string[]) => {
+    setActionError(null);
+    setImportingPath(paths[0] ?? null);
+    try {
+      const res = await authFetch('/api/train/datasets/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          paths.length === 1 ? { path: paths[0] } : { paths }
+        ),
+      });
+      const data = (await res.json()) as { dataset?: TrainDatasetInfo; error?: string };
+      if (!res.ok || !data.dataset) {
+        throw new Error(data.error || 'Failed to import dataset.');
+      }
+      setDataset(data.dataset);
+      setImportOpen(false);
+      setImportChecked(new Set());
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to import dataset.');
+    } finally {
+      setImportingPath(null);
+    }
+  };
+
   const handleLoadSampleDataset = async () => {
     setActionError(null);
     setUploading(true);
@@ -474,6 +555,8 @@ export function TrainStudio({
           jobName: jobName.trim() || 'omnirun-lora',
           baseModel: baseModel.trim(),
           datasetId: dataset?.datasetId,
+          mode: trainMode,
+          steps: trainMode === 'grpo' ? 300 : undefined,
           loraR,
           loraAlpha: loraR * 2,
           learningRate: Number.isFinite(parsedLr) && parsedLr > 0 ? parsedLr : 2e-4,
@@ -735,7 +818,124 @@ export function TrainStudio({
                 <Sparkles className="h-3 w-3 text-[var(--accent)]" />
                 Load Sample (.jsonl)
               </button>
+              <button
+                type="button"
+                onClick={() => void handleOpenImporter()}
+                disabled={importLoading || isRunning}
+                title="Pick a dataset from your eyght-sandbox folder"
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors whitespace-nowrap disabled:opacity-50"
+              >
+                <FolderOpen className="h-3 w-3 text-[var(--accent)]" />
+                {importLoading ? 'Scanning...' : 'Pick from eyght-sandbox'}
+              </button>
             </div>
+
+            {importOpen && (
+              <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-subtle)] p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[10px] text-[var(--text-muted)] truncate">
+                    {importRoot} · {importFiles.length} datasets
+                    {importChecked.size > 0 && ` · ${importChecked.size} selected`}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {importChecked.size > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleImportPick(Array.from(importChecked))}
+                        disabled={Boolean(importingPath)}
+                        className="inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-[11px] font-semibold text-white disabled:opacity-50"
+                        style={{ backgroundColor: 'var(--accent)' }}
+                      >
+                        Import {importChecked.size} combined
+                      </button>
+                    )}
+                    <input
+                      type="text"
+                      value={importQuery}
+                      onChange={(e) => setImportQuery(e.target.value)}
+                      placeholder="filter..."
+                      className="w-40 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                  </div>
+                </div>
+                <div className="max-h-56 divide-y divide-[var(--border-subtle)] overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
+                  {importFiles.length === 0 ? (
+                    <div className="p-3 text-xs text-[var(--text-muted)]">
+                      No .jsonl / .json / .csv datasets found in {importRoot}
+                    </div>
+                  ) : (
+                    importFiles
+                      .filter(
+                        (f) =>
+                          !importQuery.trim() ||
+                          `${f.name} ${f.folder}`
+                            .toLowerCase()
+                            .includes(importQuery.toLowerCase())
+                      )
+                      .map((f) => {
+                        const isPicking = importingPath === f.path;
+                        return (
+                          <div
+                            key={f.path}
+                            className={`flex items-center gap-2 px-3 py-1.5 transition-colors ${
+                              dataset?.path === f.path
+                                ? 'bg-[var(--accent-soft)]'
+                                : 'hover:bg-[var(--bg-hover)]/60'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={importChecked.has(f.path)}
+                              disabled={Boolean(importingPath)}
+                              onChange={(e) => {
+                                setImportChecked((prev) => {
+                                  const next = new Set(prev);
+                                  if (e.target.checked) next.add(f.path);
+                                  else next.delete(f.path);
+                                  return next;
+                                });
+                              }}
+                              className="shrink-0 accent-[var(--accent)]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleImportPick(
+                                  importChecked.has(f.path)
+                                    ? Array.from(importChecked)
+                                    : [f.path]
+                                )
+                              }
+                              disabled={Boolean(importingPath)}
+                              className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left disabled:opacity-50"
+                            >
+                            <span className="flex min-w-0 items-center gap-2">
+                              <FileText className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                              <span className="truncate font-mono text-[11px] text-[var(--text-primary)]">
+                                {f.name}
+                              </span>
+                              <span className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                                {f.folder}
+                              </span>
+                            </span>
+                            <span className="flex shrink-0 items-center gap-2">
+                              {isPicking && <Loader2 className="h-3 w-3 animate-spin text-[var(--accent)]" />}
+                              <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                                {(f.sizeBytes / 1024 / 1024).toFixed(1)} MB
+                              </span>
+                            </span>
+                            </button>
+                          </div>
+                        );
+                      })
+                  )}
+                </div>
+                <p className="text-[10px] text-[var(--text-muted)]">
+                  Click a checkbox on several datasets + "Import N combined" to merge them into one training set. Click a name to use just that one (no
+                  copy, no size limit).
+                </p>
+              </div>
+            )}
 
             <div
               onDragOver={(e) => {
@@ -877,7 +1077,38 @@ export function TrainStudio({
             <div className="space-y-3.5">
               <div>
                 <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-                  Base Model (Hugging Face Repo ID)
+                  Training Mode
+                </label>
+                <div className="flex gap-1.5">
+                  {([
+                    { id: 'sft', label: 'SFT (LoRA fine-tune)' },
+                    { id: 'grpo', label: 'RL / GRPO (reward)' },
+                  ] as const).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      disabled={isRunning}
+                      onClick={() => setTrainMode(m.id)}
+                      className={`flex-1 rounded-lg border px-3 py-2 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                        trainMode === m.id
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                          : 'border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+                {trainMode === 'grpo' && (
+                  <p className="mt-1.5 text-[10px] text-[var(--text-muted)]">
+                    RL reward: the model earns +1 when its generated answer matches the
+                    dataset answer (math verifier), +0.1 for correct format.
+                  </p>
+                )}
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+                  Base Model (Hugging Face Repo ID / ★ local scratch model)
                 </label>
                 <input
                   type="text"
@@ -888,6 +1119,23 @@ export function TrainStudio({
                   className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                 />
                 <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {localModels.map((lm) => (
+                    <button
+                      key={lm.id}
+                      type="button"
+                      disabled={isRunning}
+                      onClick={() => setBaseModel(lm.path)}
+                      title={`Scratch-trained model: ${lm.path}`}
+                      className="rounded-md border px-2 py-1 font-mono text-[10px] font-medium transition-colors whitespace-nowrap"
+                      style={{
+                        backgroundColor: 'var(--status-local-bg)',
+                        borderColor: 'var(--status-local-border)',
+                        color: 'var(--status-local-text)',
+                      }}
+                    >
+                      ★ {lm.id}
+                    </button>
+                  ))}
                   {BASE_MODEL_PRESETS.map((preset) => (
                     <button
                       key={preset}

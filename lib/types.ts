@@ -53,7 +53,8 @@ export type BuiltinToolId =
   | 'fetch_url'
   | 'rss_read'
   | 'playwright_browse'
-  | 'home_assistant';
+  | 'home_assistant'
+  | 'skill_read';
 
 export type ToolCategory = 'data' | 'browser' | 'physical';
 
@@ -273,6 +274,12 @@ export interface HardwareTelemetry {
     freeBytes: number;
     totalBytes: number;
     freeGB: number;
+    drives?: Array<{
+      path: string;
+      freeBytes: number;
+      totalBytes: number;
+      freeGB: number;
+    }>;
   };
   gpu: {
     available: boolean;
@@ -319,14 +326,6 @@ export interface OmniRunMeta {
   reason: string;
   latency_ms: number;
   tokens_per_sec: number;
-  rag?: {
-    collection: string;
-    mode: RagRetrievalMode;
-    embeddingBackend: RagEmbeddingBackend;
-    retrievedChunks: number;
-    latencyMs: number;
-    citations: RagCitation[];
-  };
 }
 
 export interface TelemetryEntry {
@@ -353,6 +352,7 @@ export interface ActiveProcessInfo {
   modelPath: string;
   mmprojPath?: string;
   embeddings?: boolean;
+  ctxSize?: number;
   estimatedVramMb?: number;
   activeRequests?: number;
   queuedRequests?: number;
@@ -502,6 +502,7 @@ export interface TrainHyperparameters {
   jobName: string;
   baseModel: string;
   datasetId: string;
+  mode?: 'sft' | 'grpo';
   loraR: number;
   loraAlpha: number;
   learningRate: number;
@@ -539,6 +540,7 @@ export interface TrainStatusPayload {
   cliCommand: string | null;
   outputDir: string | null;
   ggufPath: string | null;
+  registeredModelId?: string | null;
   dataset: TrainDatasetInfo | null;
   metrics: TrainMetricPoint[];
   logs: TrainLogEntry[];
@@ -631,6 +633,8 @@ export interface ScratchStatusPayload {
   jobJsonPath: string | null;
   cliCommand: string | null;
   outputDir: string | null;
+  ggufPath?: string | null;
+  registeredModelId?: string | null;
   paramCount: number | null;
   corpus: ScratchCorpusInfo | null;
   metrics: ScratchMetricPoint[];
@@ -1077,109 +1081,53 @@ export interface OpsOverviewPayload {
   updateCheck: UpdateCheckResult | null;
 }
 
-// --- Local Knowledge Base & Hybrid RAG Types ---
 
-export type RagChunkingMode = 'auto' | 'code' | 'markdown' | 'fixed';
-export type RagRetrievalMode = 'hybrid' | 'dense' | 'bm25';
-export type RagEmbeddingBackend = 'llama-local' | 'gemini-embedding' | 'hashed-projection';
 
-export interface RagCitation {
-  index: number;
-  chunkId: string;
-  documentId: string;
-  relativePath: string;
-  language: string;
-  symbolName: string | null;
-  startLine: number;
-  endLine: number;
-  score: number;
-  excerpt: string;
-}
 
-export interface OmniRunRagRequestOptions {
-  collection: string;
-  top_k?: number;
-  mode?: RagRetrievalMode;
-  min_score?: number;
-  include_citations?: boolean;
-  max_context_tokens?: number;
-}
+// ---------------- Agent Build Studio (model workspaces) ----------------
 
-export interface RagDocumentInfo {
-  id: string;
-  relativePath: string;
-  language: string;
-  sourceType: 'folder' | 'upload' | 'note';
-  sizeBytes: number;
-  contentHash: string;
-  chunkCount: number;
-  updatedAt: string;
-}
-
-export interface RagCollectionSummary {
+export interface WorkspaceSummary {
   id: string;
   name: string;
-  description: string;
-  ownerId: string;
-  ownerUsername: string;
-  shared: boolean;
-  chunkingMode: RagChunkingMode;
-  linkedFolderPath: string | null;
-  lastSyncedAt: string | null;
-  embeddingBackend: RagEmbeddingBackend;
-  embeddingDims: number;
-  documentCount: number;
-  chunkCount: number;
-  totalBytes: number;
   createdAt: string;
-  updatedAt: string;
+  fileCount: number;
+  totalBytes: number;
 }
 
-export interface RagCollectionDetailPayload {
-  collection: RagCollectionSummary;
-  documents: RagDocumentInfo[];
+export interface WorkspaceFileInfo {
+  path: string;
+  sizeBytes: number;
+  modifiedAt: string;
 }
 
-export interface RagSearchHit {
-  rank: number;
-  chunkId: string;
-  documentId: string;
-  relativePath: string;
-  language: string;
-  symbolName: string | null;
-  startLine: number;
-  endLine: number;
-  text: string;
-  tokenEstimate: number;
-  score: number;
-  bm25Score: number;
-  vectorScore: number;
+export type BuildStepType =
+  | 'write'
+  | 'append'
+  | 'read'
+  | 'list'
+  | 'correction'
+  | 'salvage'
+  | 'final'
+  | 'error'
+  | 'info';
+
+export interface BuildStepInfo {
+  n: number;
+  type: BuildStepType;
+  path?: string;
+  bytes?: number;
+  detail: string;
+  at: string;
 }
 
-export interface RagQueryResponse {
-  collectionId: string;
-  query: string;
-  mode: RagRetrievalMode;
-  embeddingBackend: RagEmbeddingBackend;
-  latencyMs: number;
-  totalChunksSearched: number;
-  hits: RagSearchHit[];
-  citations: RagCitation[];
+export interface BuildRunInfo {
+  id: string;
+  workspaceId: string;
+  model: string;
+  status: 'running' | 'done' | 'error';
+  steps: BuildStepInfo[];
+  summary: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+  error?: string | null;
 }
-
-export interface RagFolderIndexResult {
-  collectionId: string;
-  folderPath: string;
-  added: number;
-  updated: number;
-  unchanged: number;
-  removed: number;
-  skipped: number;
-  totalDocuments: number;
-  totalChunks: number;
-  embeddingBackend: RagEmbeddingBackend;
-  durationMs: number;
-}
-
-
-

@@ -58,25 +58,69 @@ function computeCpuUsagePct(): number {
   return Math.max(0, Math.min(100, Math.round(usage * 10) / 10));
 }
 
-function inspectDiskSpace(): NonNullable<HardwareTelemetry['disk']> {
-  const targetDir = path.resolve(os.homedir(), '.omnirun');
-  let probePath = targetDir;
-  if (!fs.existsSync(probePath)) {
-    probePath = os.homedir();
-  }
+interface DriveSpaceInfo {
+  path: string;
+  freeBytes: number;
+  totalBytes: number;
+  freeGB: number;
+}
+
+function inspectOneDrive(root: string): DriveSpaceInfo | null {
   try {
-    const stats = fs.statfsSync(probePath);
+    const stats = fs.statfsSync(root);
     const bsize = Number(stats.bsize) || 4096;
     const totalBytes = Number(stats.blocks) * bsize;
     const freeBytes = Number(stats.bavail ?? stats.bfree) * bsize;
-    const freeGB = Math.round((freeBytes / (1024 ** 3)) * 10) / 10;
+    if (totalBytes <= 0) return null;
     return {
-      path: probePath,
+      path: root,
       freeBytes,
       totalBytes,
-      freeGB,
+      freeGB: Math.round((freeBytes / 1024 ** 3) * 10) / 10,
     };
   } catch {
+    return null;
+  }
+}
+
+function inspectDiskSpace(): NonNullable<HardwareTelemetry['disk']> {
+  // Probe the OmniRun data dir (where downloads / training outputs land).
+  const dataDir = process.env.OMNIRUN_DATA_DIR?.trim()
+    ? path.resolve(process.env.OMNIRUN_DATA_DIR.trim())
+    : path.resolve(os.homedir(), '.omnirun');
+  const probePath = dataDir;
+
+  // Enumerate every fixed drive so the UI shows ALL storage (not just the
+  // system drive). Windows: probe C: through Z:; others: the data-dir root.
+  const drives: DriveSpaceInfo[] = [];
+  const seenRoots = new Set<string>();
+
+  if (process.platform === 'win32') {
+    for (let code = 67; code <= 90; code++) {
+      const root = `${String.fromCharCode(code)}:\\`;
+      const info = inspectOneDrive(root);
+      if (info && !seenRoots.has(root)) {
+        seenRoots.add(root);
+        drives.push(info);
+      }
+    }
+  } else {
+    const root = path.parse(probePath).root;
+    const info = inspectOneDrive(root);
+    if (info) {
+      seenRoots.add(root);
+      drives.push(info);
+    }
+  }
+
+  // Primary = the OmniRun data drive if we found it, otherwise the drive
+  // with the most free space (so the user always sees their big storage).
+  const dataRoot = path.parse(path.resolve(probePath)).root.toUpperCase();
+  const dataDrive = drives.find((d) => d.path.toUpperCase() === dataRoot);
+  const biggest = [...drives].sort((a, b) => b.freeBytes - a.freeBytes)[0];
+  const primary = dataDrive ?? biggest ?? null;
+
+  if (!primary) {
     return {
       path: probePath,
       freeBytes: 0,
@@ -84,6 +128,12 @@ function inspectDiskSpace(): NonNullable<HardwareTelemetry['disk']> {
       freeGB: 0,
     };
   }
+
+  return {
+    ...primary,
+    path: probePath,
+    drives,
+  };
 }
 
 async function queryNvidiaGpu(): Promise<HardwareTelemetry['gpu']> {

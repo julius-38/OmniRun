@@ -31,6 +31,7 @@ const VALID_BUILTINS: BuiltinToolId[] = [
   'rss_read',
   'playwright_browse',
   'home_assistant',
+  'skill_read',
 ];
 
 export function getDefaultToolsConfig(): OmniRunToolsConfig {
@@ -42,6 +43,7 @@ export function getDefaultToolsConfig(): OmniRunToolsConfig {
       'rss_read',
       'playwright_browse',
       'home_assistant',
+      'skill_read',
     ],
     playwright: {
       headless: true,

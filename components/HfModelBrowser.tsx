@@ -1,7 +1,7 @@
 'use client';
 
 import { Check, Eye, Loader2, Plus, Search, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { authFetch } from '@/lib/authClient';
 import type { HfModelFile, HfRepoSummary, OmniRunConfig } from '@/lib/types';
 
@@ -50,6 +50,14 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
 
+  // Keep onClose in a ref so the open-effect does not re-run when the parent
+  // re-renders (telemetry polling passes a new inline onClose each render,
+  // which previously reset the search back to the default list).
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
   const runSearch = async (searchTerm: string) => {
     setSearching(true);
     setSearchError(null);
@@ -84,14 +92,14 @@ export function HfModelBrowser({ open, onClose, onAdded }: HfModelBrowserProps) 
       });
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => {
       active = false;
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [open, onClose]);
+  }, [open]);
 
   const loadRepoFiles = async (repoId: string) => {
     setSelectedRepo(repoId);

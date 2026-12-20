@@ -10,6 +10,12 @@ function formatBytesToGB(bytes: number): string {
   return (bytes / (1024 * 1024 * 1024)).toFixed(1);
 }
 
+function formatFreeSpace(bytes: number): string {
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 1024) return `${(gb / 1024).toFixed(1)} TB`;
+  return `${gb.toFixed(0)} GB`;
+}
+
 export function HardwareCards({ hardware }: HardwareCardsProps) {
   if (!hardware) {
     return (
@@ -36,7 +42,7 @@ export function HardwareCards({ hardware }: HardwareCardsProps) {
       : 0;
 
   return (
-    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
       <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 transition-colors">
         <div className="flex items-center justify-between gap-2">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
@@ -131,6 +137,49 @@ export function HardwareCards({ hardware }: HardwareCardsProps) {
               No NVIDIA GPU detected
             </div>
           </>
+        )}
+      </div>
+
+      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 transition-colors">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            Storage
+          </span>
+          <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+            {hardware.disk?.drives?.length ?? 0} drives
+          </span>
+        </div>
+        {(hardware.disk?.drives ?? []).length > 0 ? (
+          <div className="mt-2.5 space-y-2">
+            {(hardware.disk?.drives ?? []).map((drive) => {
+              const usedPct =
+                drive.totalBytes > 0
+                  ? Math.min(100, Math.max(0, ((drive.totalBytes - drive.freeBytes) / drive.totalBytes) * 100))
+                  : 0;
+              return (
+                <div key={drive.path}>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] font-semibold text-[var(--text-primary)]">
+                      {drive.path}
+                    </span>
+                    <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                      {formatFreeSpace(drive.freeBytes)} free of {formatFreeSpace(drive.totalBytes)}
+                    </span>
+                  </div>
+                  <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-hover)]">
+                    <div
+                      className="h-full rounded-full transition-all duration-300"
+                      style={{ width: `${usedPct}%`, backgroundColor: 'var(--status-warn-text)' }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="mt-2 font-mono text-xl font-semibold text-[var(--text-primary)] tabular-nums">
+            {hardware.disk ? `${formatFreeSpace(hardware.disk.freeBytes)} free` : '—'}
+          </div>
         )}
       </div>
     </div>

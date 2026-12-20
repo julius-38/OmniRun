@@ -546,6 +546,21 @@ const BUILTIN_CATALOG: Array<{
       },
     ],
   },
+  {
+    id: 'skill_read',
+    displayName: 'Read Expert Skill',
+    description:
+      'Read a full how-to skill guide from the local skill library (1,000+ skills: diagram design, websites, games, code, security and more). Call this BEFORE building or designing anything to follow expert rules.',
+    category: 'data',
+    parameters: [
+      {
+        name: 'name',
+        type: 'string',
+        required: true,
+        description: 'Skill name (exact or partial), e.g. "diagram-design"',
+      },
+    ],
+  },
 ];
 
 export function getToolsRegistryPayload(): ToolsRegistryPayload {
@@ -561,6 +576,9 @@ export function getToolsRegistryPayload(): ToolsRegistryPayload {
     if (item.id === 'playwright_browse') {
       configured = true;
       statusHint = pwStatus.available ? 'Chromium Ready' : 'HTTP Fallback';
+    } else if (item.id === 'skill_read') {
+      configured = true;
+      statusHint = 'Skill Library';
     } else if (item.id === 'home_assistant') {
       configured = ha.configured;
       statusHint = ha.configured
@@ -1249,6 +1267,38 @@ export function extractTablesFromHtml(html: string, maxTables = 8): ExtractedTab
   return tables;
 }
 
+async function runSkillReadTool(args: Record<string, unknown>): Promise<{
+  summary: string;
+  output: unknown;
+}> {
+  const { readSkillContent } = await import('./skills');
+  const needle = String(args.name ?? args.skill ?? args.input ?? '').trim();
+  if (!needle) {
+    throw new Error('skill_read requires a "name" string, e.g. {"name": "diagram-design"}.');
+  }
+  const skill = readSkillContent(needle);
+  if (!skill) {
+    const { getSkillsIndex } = await import('./skills');
+    const suggestions = getSkillsIndex()
+      .filter((s) => needle.toLowerCase().split(/[\s-]+/).some((w) => s.name.toLowerCase().includes(w)))
+      .slice(0, 10)
+      .map((s) => s.name);
+    throw new Error(
+      `No skill matches "${needle}".${
+        suggestions.length ? ` Close skills: ${suggestions.join(', ')}.` : ' Try a shorter/partial name.'
+      }`
+    );
+  }
+  return {
+    summary: `Loaded skill "${skill.name}" (${skill.content.length} chars)`,
+    output: {
+      skill: skill.name,
+      folder: skill.folder,
+      content: skill.content,
+    },
+  };
+}
+
 function extractLinksFromHtml(
   html: string,
   baseUrl: string
@@ -1271,7 +1321,11 @@ async function runPlaywrightBrowseTool(args: Record<string, unknown>): Promise<{
 }> {
   const rawUrl = String(args.url ?? args.input ?? '').trim();
   if (!rawUrl) {
-    throw new Error('playwright_browse requires a "url" string.');
+    throw new Error(
+      'playwright_browse requires a "url" string. Call the tool again with the full JSON, ' +
+        'for example: {"url": "https://example.com/page", "action": "extract_tables"}. ' +
+        'Never call it with "action" alone - the url is always required.'
+    );
   }
   const safeUrl = await assertSafePublicUrl(rawUrl);
   const rawAction = String(args.action ?? 'read').trim().toLowerCase();
@@ -1761,6 +1815,9 @@ export async function executeOpenTool(params: {
         break;
       case 'home_assistant':
         result = await runHomeAssistantTool(params.args);
+        break;
+      case 'skill_read':
+        result = await runSkillReadTool(params.args);
         break;
       default:
         if (!webhook) {

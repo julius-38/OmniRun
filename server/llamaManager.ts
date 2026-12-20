@@ -39,7 +39,10 @@ import { getDiscoveredOllamaModels } from './ollamaScanner';
 
 export { QueueBackpressureError };
 
-const OMNIRUN_MODELS_DIR = path.resolve(os.homedir(), '.omnirun', 'models');
+const OMNIRUN_DATA_DIR = process.env.OMNIRUN_DATA_DIR?.trim()
+  ? path.resolve(process.env.OMNIRUN_DATA_DIR.trim())
+  : path.resolve(os.homedir(), '.omnirun');
+const OMNIRUN_MODELS_DIR = path.join(OMNIRUN_DATA_DIR, 'models');
 const PORT_MIN = 11500;
 const PORT_MAX = 11599;
 const MAX_LOG_ENTRIES = 250;
@@ -56,6 +59,7 @@ interface ActiveLlamaProcess {
   mmprojPath?: string;
   embeddings?: boolean;
   systemPrompt?: string;
+  ctxSize: number;
   estimatedVramMb: number;
   priority: number;
   maxConcurrency: number;
@@ -833,6 +837,7 @@ class LlamaManager {
       status: p.status,
       startedAt: p.startedAt,
       modelPath: p.modelPath,
+      ctxSize: p.ctxSize,
       ...(p.mmprojPath ? { mmprojPath: p.mmprojPath } : {}),
       ...(p.embeddings ? { embeddings: true } : {}),
       estimatedVramMb: p.estimatedVramMb,
@@ -1408,7 +1413,10 @@ class LlamaManager {
     throw new Error(`Timed out waiting for llama-server health check on port ${port}.`);
   }
 
-  public async loadModel(modelId: string): Promise<ActiveProcessInfo> {
+  public async loadModel(
+    modelId: string,
+    opts?: { minCtx?: number }
+  ): Promise<ActiveProcessInfo> {
     if (this.runtimeMode !== 'local' || !this.llamaServerPath) {
       throw new Error(
         'Cannot load local models in Cloud Sandbox mode. Install llama.cpp (llama-server) locally to run GGUF inference.'
@@ -1424,6 +1432,7 @@ class LlamaManager {
         status: existing.status,
         startedAt: existing.startedAt,
         modelPath: existing.modelPath,
+        ctxSize: existing.ctxSize,
         ...(existing.mmprojPath ? { mmprojPath: existing.mmprojPath } : {}),
         ...(existing.embeddings ? { embeddings: true } : {}),
       };
@@ -1459,7 +1468,7 @@ class LlamaManager {
           mmprojPath = mmPath;
         }
         embeddings = Boolean(hfModel.embeddings);
-        ctxSize = hfModel.ctx_size;
+        ctxSize = Math.max(hfModel.ctx_size, opts?.minCtx ?? 0);
         nGpuLayers = hfModel.n_gpu_layers;
         systemPrompt = hfModel.system_prompt;
       } else if (ollamaModel) {
@@ -1467,7 +1476,7 @@ class LlamaManager {
           throw new Error(`Ollama blob file missing on disk: ${ollamaModel.blobPath}`);
         }
         modelPath = ollamaModel.blobPath;
-        ctxSize = 4096;
+        ctxSize = Math.max(8192, opts?.minCtx ?? 8192);
         nGpuLayers = -1;
       } else {
         throw new Error(`Unknown local model "${modelId}".`);
@@ -1589,6 +1598,7 @@ class LlamaManager {
         mmprojPath,
         embeddings,
         systemPrompt,
+        ctxSize,
         estimatedVramMb,
         priority,
         maxConcurrency,
@@ -1645,6 +1655,7 @@ class LlamaManager {
           status: procInfo.status,
           startedAt: procInfo.startedAt,
           modelPath: procInfo.modelPath,
+          ctxSize: procInfo.ctxSize,
           ...(procInfo.mmprojPath ? { mmprojPath: procInfo.mmprojPath } : {}),
           ...(procInfo.embeddings ? { embeddings: true } : {}),
           estimatedVramMb: procInfo.estimatedVramMb,
@@ -1734,22 +1745,34 @@ class LlamaManager {
     this.syncObservabilityGauges();
   }
 
-  public async ensureModelReadyForInference(requestedModel?: string): Promise<ActiveLlamaProcess> {
+  public async ensureModelReadyForInference(
+    requestedModel?: string,
+    opts?: { minCtx?: number }
+  ): Promise<ActiveLlamaProcess> {
     if (this.runtimeMode !== 'local') {
       throw new Error('llama-server is not available in Cloud Sandbox mode.');
     }
 
+    const minCtx = opts?.minCtx ?? 0;
+
     if (requestedModel && requestedModel !== 'auto') {
       const active = this.activeProcesses.get(requestedModel);
-      if (active && active.status === 'loaded') return active;
-      await this.loadModel(requestedModel);
+      if (active && active.status === 'loaded') {
+        if (minCtx > 0 && active.ctxSize < minCtx) {
+          // reload with the larger context the caller needs
+          await this.unloadModel(requestedModel);
+        } else {
+          return active;
+        }
+      }
+      await this.loadModel(requestedModel, { minCtx });
       const loaded = this.activeProcesses.get(requestedModel);
       if (!loaded) throw new Error(`Failed to load model "${requestedModel}".`);
       return loaded;
     }
 
     const loaded = this.getFirstLoadedModel();
-    if (loaded) return loaded;
+    if (loaded && (!minCtx || loaded.ctxSize >= minCtx)) return loaded;
 
     const config = getConfig();
     const firstDownloaded = this.getConfiguredModelsState().find((m) => m.downloaded);
@@ -1760,7 +1783,7 @@ class LlamaManager {
       throw new Error('No local models configured or detected on disk.');
     }
 
-    await this.loadModel(targetId);
+    await this.loadModel(targetId, { minCtx });
     const active = this.activeProcesses.get(targetId);
     if (!active) throw new Error(`Failed to load model "${targetId}".`);
     return active;

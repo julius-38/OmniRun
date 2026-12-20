@@ -4,7 +4,6 @@ import {
   ArrowUp,
   AudioLines,
   Ban,
-  BookOpen,
   Check,
   ChevronDown,
   ChevronUp,
@@ -45,7 +44,6 @@ import type {
   GeminiTtsVoice,
   OllamaModelInfo,
   OmniRunMeta,
-  RagCollectionSummary,
   RuntimeMode,
   ToolExecutionResult,
   ToolsRegistryPayload,
@@ -397,9 +395,6 @@ export function ChatTester({
     'playwright_browse',
   ]);
   const [expandedObservations, setExpandedObservations] = useState<Record<string, boolean>>({});
-  const [ragCollections, setRagCollections] = useState<RagCollectionSummary[]>([]);
-  const [selectedRagCollection, setSelectedRagCollection] = useState<string>('');
-  const [expandedCitations, setExpandedCitations] = useState<Record<string, boolean>>({});
 
   // Voice Mode & Walking Anime Avatar Bot State
   const [voicePrefs, setVoicePrefs] = useState<VoicePreferences>(DEFAULT_VOICE_PREFERENCES);
@@ -521,33 +516,6 @@ export function ChatTester({
     void hydrate();
     return () => {
       active = false;
-    };
-  }, []);
-
-  // Fetch accessible local RAG knowledge collections for chat grounding
-  useEffect(() => {
-    let active = true;
-    const loadRag = async () => {
-      try {
-        const res = await authFetch('/api/rag/collections', { cache: 'no-store' });
-        if (!active || !res.ok) return;
-        const data = (await res.json()) as { collections?: RagCollectionSummary[] };
-        if (active && Array.isArray(data.collections)) {
-          setRagCollections(data.collections);
-          setSelectedRagCollection((prev) =>
-            prev && !data.collections!.some((c) => c.id === prev) ? '' : prev
-          );
-        }
-      } catch {
-        // ignore transient RAG catalog fetch error
-      }
-    };
-    const timer = setTimeout(() => {
-      void loadRag();
-    }, 0);
-    return () => {
-      active = false;
-      clearTimeout(timer);
     };
   }, []);
 
@@ -1224,16 +1192,6 @@ export function ChatTester({
               ...(activeTools.length > 0 && stepDepth < MAX_REACT_STEPS
                 ? { omnirun_tools: activeTools }
                 : {}),
-              ...(selectedRagCollection
-                ? {
-                    omnirun_rag: {
-                      collection: selectedRagCollection,
-                      top_k: 5,
-                      mode: 'hybrid',
-                      include_citations: true,
-                    },
-                  }
-                : {}),
             }),
             signal: controller.signal,
           });
@@ -1617,10 +1575,7 @@ export function ChatTester({
   const copyApiExample = async () => {
     const baseUrl =
       typeof window !== 'undefined' ? `${window.location.origin}/v1` : 'http://localhost:3000/v1';
-    const apiModel = selectedRagCollection
-      ? `rag:${selectedRagCollection}@${effectiveModel}`
-      : effectiveModel;
-    const cmd = `curl ${baseUrl}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${apiModel}","messages":[{"role":"user","content":"Hello OmniRun"}]}'\n\ncurl ${baseUrl}/embeddings \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"auto","input":"Semantic search vector"}'`;
+    const cmd = `curl ${baseUrl}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${effectiveModel}","messages":[{"role":"user","content":"Hello OmniRun"}]}'\n\ncurl ${baseUrl}/embeddings \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"auto","input":"Semantic search vector"}'`;
     try {
       await navigator.clipboard.writeText(cmd);
       setCopiedCurl(true);
@@ -1718,32 +1673,6 @@ export function ChatTester({
         </div>
 
         <div className="flex items-center gap-1.5">
-          <div className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-xs">
-            <BookOpen
-              className="h-3.5 w-3.5 shrink-0"
-              style={{
-                color: selectedRagCollection ? 'var(--accent)' : 'var(--text-muted)',
-              }}
-            />
-            <label htmlFor="omnirun-rag-select" className="sr-only">
-              Knowledge Base RAG context
-            </label>
-            <select
-              id="omnirun-rag-select"
-              value={selectedRagCollection}
-              onChange={(e) => setSelectedRagCollection(e.target.value)}
-              title="Attach a local Knowledge Base collection for Hybrid RAG grounding"
-              className="max-w-[145px] bg-transparent font-mono text-[11px] text-[var(--text-primary)] focus:outline-none"
-            >
-              <option value="">No Knowledge</option>
-              {ragCollections.map((col) => (
-                <option key={col.id} value={col.id}>
-                  KB: {col.name} ({col.chunkCount})
-                </option>
-              ))}
-            </select>
-          </div>
-
           <label htmlFor="omnirun-model-select" className="sr-only">
             Target model
           </label>
@@ -1956,7 +1885,7 @@ export function ChatTester({
             </button>
           </div>
           <pre className="mt-2 overflow-x-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-code)] p-3 font-mono text-[11px] text-[var(--text-primary)]">
-            {`POST /v1/chat/completions  |  POST /v1/embeddings  |  GET /v1/models\nbaseURL: "${typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000'}/v1"   model: "${selectedRagCollection ? `rag:${selectedRagCollection}@${effectiveModel}` : effectiveModel}"`}
+            {`POST /v1/chat/completions  |  POST /v1/embeddings  |  GET /v1/models\nbaseURL: "${typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000'}/v1"   model: "${effectiveModel}"`}
           </pre>
         </div>
       )}
@@ -2409,70 +2338,6 @@ export function ChatTester({
                       <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         Generating response...
-                      </div>
-                    )}
-
-                    {msg.meta?.rag && (
-                      <div className="mt-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2 min-w-0">
-                            <BookOpen className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-                            <span className="font-mono font-medium text-[var(--text-primary)]">
-                              rag:{msg.meta.rag.collection}
-                            </span>
-                            <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                              {msg.meta.rag.retrievedChunks} source
-                              {msg.meta.rag.retrievedChunks === 1 ? '' : 's'} · {msg.meta.rag.mode}{' '}
-                              · {msg.meta.rag.latencyMs} ms
-                            </span>
-                          </div>
-                          {msg.meta.rag.citations.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setExpandedCitations((prev) => ({
-                                  ...prev,
-                                  [msg.id]: !prev[msg.id],
-                                }))
-                              }
-                              className="inline-flex items-center gap-1 font-mono text-[11px] text-[var(--accent)] hover:underline"
-                            >
-                              {expandedCitations[msg.id] ? 'Hide sources' : 'View sources'}
-                              {expandedCitations[msg.id] ? (
-                                <ChevronUp className="h-3 w-3" />
-                              ) : (
-                                <ChevronDown className="h-3 w-3" />
-                              )}
-                            </button>
-                          )}
-                        </div>
-
-                        {expandedCitations[msg.id] && msg.meta.rag.citations.length > 0 && (
-                          <div className="mt-2.5 space-y-2 border-t border-[var(--border-subtle)] pt-2.5">
-                            {msg.meta.rag.citations.map((cit) => (
-                              <div
-                                key={cit.chunkId}
-                                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-code)] p-2.5"
-                              >
-                                <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
-                                  <span className="text-[var(--text-primary)] truncate">
-                                    <span className="text-[var(--accent)] font-semibold">
-                                      [{cit.index}]
-                                    </span>{' '}
-                                    {cit.relativePath}:L{cit.startLine}-L{cit.endLine}
-                                    {cit.symbolName ? ` (${cit.symbolName})` : ''}
-                                  </span>
-                                  <span className="text-[10px] text-[var(--text-muted)] tabular-nums shrink-0">
-                                    score {cit.score.toFixed(3)}
-                                  </span>
-                                </div>
-                                <pre className="mt-1.5 overflow-x-auto whitespace-pre-wrap font-mono text-[10px] leading-relaxed text-[var(--text-secondary)]">
-                                  {cit.excerpt}
-                                </pre>
-                              </div>
-                            ))}
-                          </div>
-                        )}
                       </div>
                     )}
 

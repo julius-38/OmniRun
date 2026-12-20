@@ -2,7 +2,6 @@
 
 import {
   Activity,
-  BookOpen,
   Check,
   ChevronDown,
   Cpu,
@@ -10,6 +9,7 @@ import {
   FlaskConical,
   Gauge,
   Hammer,
+  Bot,
   LayoutDashboard,
   Lock,
   LogOut,
@@ -31,10 +31,10 @@ import type { RuntimeMode, SecurityUserView } from '@/lib/types';
 
 export type ActiveTab =
   | 'dashboard'
-  | 'knowledge'
   | 'benchmark'
   | 'train'
   | 'build'
+  | 'agent'
   | 'ops'
   | 'yaml'
   | 'security';
@@ -162,18 +162,6 @@ export function HeaderBar({
           </button>
           <button
             type="button"
-            onClick={() => onTabChange('knowledge')}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
-              activeTab === 'knowledge'
-                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-subtle)]'
-                : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-            }`}
-          >
-            <BookOpen className="h-3.5 w-3.5 shrink-0" />
-            Knowledge
-          </button>
-          <button
-            type="button"
             onClick={() => onTabChange('benchmark')}
             className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
               activeTab === 'benchmark'
@@ -207,6 +195,18 @@ export function HeaderBar({
           >
             <Hammer className="h-3.5 w-3.5 shrink-0" />
             Build
+          </button>
+          <button
+            type="button"
+            onClick={() => onTabChange('agent')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+              activeTab === 'agent'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-subtle)]'
+                : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Bot className="h-3.5 w-3.5 shrink-0" />
+            Agent Build
           </button>
           <button
             type="button"
