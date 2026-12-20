@@ -931,7 +931,7 @@ export function TrainStudio({
                   )}
                 </div>
                 <p className="text-[10px] text-[var(--text-muted)]">
-                  Click a checkbox on several datasets + "Import N combined" to merge them into one training set. Click a name to use just that one (no
+                  Click a checkbox on several datasets + &quot;Import N combined&quot; to merge them into one training set. Click a name to use just that one (no
                   copy, no size limit).
                 </p>
               </div>

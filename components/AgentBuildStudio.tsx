@@ -103,6 +103,7 @@ export function AgentBuildStudio({ runtimeMode }: AgentBuildStudioProps) {
   }, []);
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- one-time workspace load and default selection
     void refreshWorkspaces().then((list) => {
       if (list.length > 0) setActiveId((prev) => prev ?? list[0].id);
     });
@@ -132,6 +133,7 @@ export function AgentBuildStudio({ runtimeMode }: AgentBuildStudioProps) {
   }, [refreshWorkspaces]);
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- loading files for the active workspace is intentional here
     if (activeId) void refreshFiles(activeId);
     setSelectedFile(null);
     setConfirmDelete(false);

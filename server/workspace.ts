@@ -432,7 +432,6 @@ RULES:
 
 function buildSkillsIntro(): string {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { buildSkillsPromptSection } = require('./skills') as {
       buildSkillsPromptSection: (max?: number) => string;
     };
