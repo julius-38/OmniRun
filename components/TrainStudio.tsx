@@ -70,11 +70,25 @@ function triggerFileDownload(filename: string, mimeType: string, content: string
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-const BASE_MODEL_PRESETS = [
-  'Qwen/Qwen2.5-3B-Instruct',
-  'meta-llama/Llama-3.2-3B-Instruct',
-  'HuggingFaceTB/SmolLM2-1.7B-Instruct',
-  'mistralai/Mistral-7B-Instruct-v0.3',
+const BASE_MODEL_PRESETS: Array<{ repo: string; label: string; tier: string }> = [
+  // --- Small / any PC (CPU or ~6GB GPU) ---
+  { repo: 'HuggingFaceTB/SmolLM2-360M-Instruct', label: 'SmolLM2-360M', tier: 'any PC' },
+  { repo: 'HuggingFaceTB/SmolLM2-1.7B-Instruct', label: 'SmolLM2-1.7B', tier: 'any PC' },
+  { repo: 'Qwen/Qwen2.5-0.5B-Instruct', label: 'Qwen2.5-0.5B', tier: 'any PC' },
+  { repo: 'meta-llama/Llama-3.2-1B-Instruct', label: 'Llama-3.2-1B', tier: 'any PC' },
+  // --- ~8GB GPU ---
+  { repo: 'Qwen/Qwen2.5-1.5B-Instruct', label: 'Qwen2.5-1.5B', tier: '~8GB GPU' },
+  { repo: 'Qwen/Qwen2.5-3B-Instruct', label: 'Qwen2.5-3B', tier: '~8GB GPU' },
+  { repo: 'meta-llama/Llama-3.2-3B-Instruct', label: 'Llama-3.2-3B', tier: '~8GB GPU' },
+  // --- ~12GB GPU ---
+  { repo: 'Qwen/Qwen2.5-Coder-7B-Instruct', label: 'Qwen2.5-Coder-7B', tier: '~12GB GPU' },
+  { repo: 'mistralai/Mistral-7B-Instruct-v0.3', label: 'Mistral-7B', tier: '~12GB GPU' },
+  // --- ~16-24GB GPU ---
+  { repo: 'Qwen/Qwen2.5-7B-Instruct', label: 'Qwen2.5-7B', tier: '~16GB GPU' },
+  { repo: 'Qwen/Qwen2.5-14B-Instruct', label: 'Qwen2.5-14B', tier: '~24GB GPU' },
+  // --- 24GB+ / heavy CPU-offload ---
+  { repo: 'Qwen/Qwen2.5-32B-Instruct', label: 'Qwen2.5-32B', tier: '24GB+ GPU' },
+  { repo: 'google/gemma-2-27b-it', label: 'Gemma-2-27B', tier: '24GB+ GPU' },
 ];
 
 const SAMPLE_JSONL_CONTENT = [
@@ -1138,17 +1152,18 @@ export function TrainStudio({
                   ))}
                   {BASE_MODEL_PRESETS.map((preset) => (
                     <button
-                      key={preset}
+                      key={preset.repo}
                       type="button"
                       disabled={isRunning}
-                      onClick={() => setBaseModel(preset)}
+                      title={`${preset.repo} — ${preset.tier}`}
+                      onClick={() => setBaseModel(preset.repo)}
                       className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
-                        baseModel === preset
+                        baseModel === preset.repo
                           ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
                           : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                       }`}
                     >
-                      {preset.split('/').pop()}
+                      {preset.label} <span className="opacity-50">· {preset.tier}</span>
                     </button>
                   ))}
                 </div>
