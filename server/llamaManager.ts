@@ -1476,7 +1476,15 @@ class LlamaManager {
           throw new Error(`Ollama blob file missing on disk: ${ollamaModel.blobPath}`);
         }
         modelPath = ollamaModel.blobPath;
-        ctxSize = Math.max(8192, opts?.minCtx ?? 8192);
+        // Builder-grade context — mirrors the Eyght agent's BUILDER_PREFIXES
+        // recipe: heavyweight builders (qwen3/qwen4/eyght-35b/eyght-v1th,
+        // eyght-ministral, inkling, muse-glimmer) get 32k upfront like the
+        // agent's num_ctx=32768; smaller models keep the 8k default.
+        const omId = ollamaModel.id.toLowerCase();
+        const isBuilder =
+          /(^|\/)(qwen3|qwen4|eyght-35b|eyght-v1th|eyght-ministral|inkling|muse-glimmer)/.test(omId);
+        const defaultCtx = isBuilder ? 32768 : 8192;
+        ctxSize = Math.max(defaultCtx, opts?.minCtx ?? defaultCtx);
         nGpuLayers = -1;
       } else {
         throw new Error(`Unknown local model "${modelId}".`);
