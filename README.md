@@ -1,79 +1,72 @@
 # OmniRun
 
-OmniRun is a self-hosted, local AI control plane for running GGUF models on your own computer. It provides a web dashboard for chat, voice, model management, and an OpenAI-compatible API, powered by `llama-server` from llama.cpp.
+**OmniRun** is a self-hosted, all-in-one local AI control plane: run GGUF models on your own PC with **no cloud API and no subscription**, through a full web dashboard with chat, voice, model management, and an OpenAI-compatible API server.
 
-It can also discover existing Ollama GGUF blobs without running an Ollama daemon, and optionally use Gemini as a cloud fallback.
+It runs local GGUF models directly via **llama.cpp (`llama-server`)**, reads your existing **Ollama models without the Ollama app even running**, and works 100% offline. Cloud (Gemini) support exists but is optional — if you don't set an API key, OmniRun locks itself to Local Only mode and everything still works.
 
-## Features
+---
 
-- Chat and voice interfaces
-- Direct local GGUF inference through llama.cpp
-- Automatic discovery of local Ollama models
-- Hugging Face GGUF model search and downloads
-- CPU, RAM, GPU, and disk telemetry
-- OpenAI-compatible `/v1` API
-- Optional Gemini cloud inference and fallback
-- Live `omnirun.yaml` configuration from the dashboard
+## What you need to add to your PC (checklist)
 
-## Requirements
+| # | Component | Required? | Where to get it |
+|---|-----------|-----------|-----------------|
+| 1 | **Node.js 20+** (includes npm) | ✅ Required | https://nodejs.org (LTS version) |
+| 2 | **llama.cpp `llama-server`** | ✅ Required for local AI | https://github.com/ggml-org/llama.cpp/releases (see install help below) |
+| 3 | **Ollama models** (any GGUFs you already have) | ⭕ Optional | https://ollama.com — OmniRun reads them straight from disk, **no Ollama daemon needed** |
+| 4 | **Gemini API key** | ❌ Not needed | Only if you *want* cloud fallback. Leave empty = 100% offline |
 
-| Component | Local inference | Cloud inference |
-| --- | --- | --- |
-| Node.js 20+ and npm | Required | Required |
-| llama.cpp `llama-server` | Required | Optional |
-| Gemini API key | Not required | Required |
-| Existing Ollama models | Optional | Optional |
+**Nothing else.** Voice mode uses your browser's built-in speech engine (no downloads), and hardware detection is automatic — OmniRun detects your CPU, RAM, and GPU by itself.
 
-OmniRun runs on Windows, macOS, and Linux. The exact llama.cpp binary package you need depends on your CPU and GPU. For local-only use, leave `GEMINI_API_KEY` unset.
+---
 
-Hardware guidance:
+## Hardware guide
 
-| Hardware | Suggested starting point |
-| --- | --- |
-| CPU only | 0.5B–3B GGUF models |
-| 6–8 GB VRAM | 7–8B models at Q4 |
-| 12 GB VRAM | 12–14B models at Q5 |
+| Your PC | What you can run |
+|---------|-------------------|
+| No GPU (CPU only) | 0.5B–3B models run fine, larger ones run slowly |
+| 6–8 GB VRAM | 7–8B models at Q4 (~5 GB files) |
+| 12 GB VRAM (e.g. RTX 4070 Ti) | 12–14B models at Q5 (~9 GB files) |
 | 16–24 GB VRAM | 24–35B models at Q4 |
 
-Use at least 8 GB of RAM (16 GB recommended) and ensure enough SSD space for the selected model. Actual performance depends on the model, quantization, CPU, GPU, and available memory.
+- **RAM:** 16 GB recommended (8 GB minimum)
+- **Disk:** models are 1–40 GB each, so keep free space on an SSD
+- **CPU:** any modern x86-64 with AVX2
 
-## Install llama.cpp
+---
 
-1. Download the appropriate llama.cpp release from <https://github.com/ggml-org/llama.cpp/releases>.
-2. Extract it to a known location.
-3. Make `llama-server` available in `PATH`, or set `LLAMA_SERVER_BIN` to the executable's full path.
+## Installing llama-server (the only real "install")
 
-Example binaries include:
+llama.cpp publishes ready-to-run binaries. Pick the one matching your system:
 
-- Windows with NVIDIA GPU: a CUDA-enabled `llama-server.exe`
-- Windows CPU-only: a CPU-enabled `llama-server.exe`
-- macOS: an Apple Silicon or Intel-compatible build
-- Linux: the build matching your CPU and GPU backend
+1. Go to https://github.com/ggml-org/llama.cpp/releases
+2. Download the archive for your platform:
+   - **Windows + NVIDIA GPU:** `llama-<version>-bin-win-cuda-x64.zip`
+   - **Windows, CPU only:** `llama-<version>-bin-win-cpu-x64.zip`
+   - **macOS:** `llama-<version>-bin-macos-arm64.zip` (Apple Silicon)
+   - **Linux:** the `linux` build matching your GPU/CPU
+3. Extract it anywhere (e.g. `C:\llama` or `~/llama`)
+4. **Either** add the extracted folder to your PATH, **or** tell OmniRun where it is with `LLAMA_SERVER_BIN` (shown below)
 
-An existing llama.cpp or Ollama installation may already provide a `llama-server` executable.
+> Tip: if you already run **Ollama**, a llama-server binary is often already on your disk from other tools — OmniRun can point at any `llama-server` executable.
+
+---
 
 ## Quick start
 
 ```bash
 npm install
 npm run build
-npm start
 ```
 
-Open <http://localhost:3000>.
+> **Note for npm 11+ users:** after `npm install`, approve the two native helper packages (one-time):
+> ```bash
+> npm install-scripts approve esbuild @tailwindcss/oxide
+> npm install
+> ```
 
-For development with live Next.js updates:
+### Windows — create `Start OmniRun.bat` next to package.json
 
-```bash
-npm install
-npm run dev
-```
-
-OmniRun accepts environment variables from the process that launches it. It does not automatically read a local `.env` file.
-
-### Windows
-
-Create `Start OmniRun.bat` next to `package.json`:
+Environment variables are **not** read from a `.env` file — set them in the launcher:
 
 ```bat
 @echo off
@@ -86,142 +79,136 @@ set "NODE_ENV=production"
 npx tsx server.ts
 ```
 
-Set `LLAMA_SERVER_BIN` to the real executable. Only set `OLLAMA_MODELS` when your Ollama models use a custom directory.
+- Set `LLAMA_SERVER_BIN` to your extracted `llama-server.exe`
+- Set `OLLAMA_MODELS` only if your models live in a custom folder (like `D:\MyModels`)
+- Keep `GEMINI_API_KEY` **empty** to stay 100% local
 
-### macOS and Linux
+Then double-click the `.bat`. Open **http://localhost:3000**.
+
+### macOS / Linux
 
 ```bash
-export LLAMA_SERVER_BIN="$HOME/llama/llama-server"
-export PORT=3000
+export LLAMA_SERVER_BIN=~/llama/llama-server   # path to your binary
 export NODE_ENV=production
-npm start
+npx tsx server.ts
 ```
 
-## Runtime modes
+Open **http://localhost:3000**.
 
-| Mode | Detection | Behavior |
-| --- | --- | --- |
-| Local Active | `llama-server` is found | Runs local GGUF models and discovers Ollama blobs |
-| Offline Local | No Gemini API key is configured | Cloud features are unavailable and local-only inference is preserved |
-| Cloud Sandbox | `llama-server` is not found | Uses Gemini when `GEMINI_API_KEY` is configured; otherwise displays setup help |
+> Dev mode (no build step, slower pages): `npm run dev`
 
-The local runtime may use existing Ollama model storage without starting or keeping Ollama running.
+---
 
-## Ollama models
+## Runtime modes (automatic)
 
-OmniRun scans these locations by default:
+| Mode | Condition | Behavior |
+|------|-----------|----------|
+| **Local Active** | `llama-server` found (PATH or `LLAMA_SERVER_BIN`) | Full local inference, Ollama blob scanning, HF model browser, telemetry |
+| **Offline Local (no API key)** | `GEMINI_API_KEY` empty | Cloud features disabled, routing locked to Local Only, browser voice |
+| **Cloud Sandbox** | no `llama-server` installed | Chat/voice route to Gemini if you set a key; otherwise shows setup help |
 
-- `~/.ollama/models`
-- `/usr/share/ollama/.ollama/models` on Linux
-- `$OLLAMA_MODELS`, when set
+You should land in **Local Active + Offline** — the fully private combo.
 
-Set `OLLAMA_MODELS` to the directory that contains `manifests/` and `blobs/`. Discovered models are shown in the dashboard and `/v1/models` with IDs such as `ollama/<name>:<tag>`.
+## Using your Ollama models (zero daemon)
 
-## Voice
+OmniRun scans your Ollama model storage and runs the GGUF blobs directly in llama-server — **Ollama can be closed or uninstalled**. Default scan locations:
 
-OmniRun can use browser speech recognition and speech synthesis with no additional server-side install. Browser support varies by platform and browser. Gemini transcription and text-to-speech can be enabled by configuring `GEMINI_API_KEY`.
+- `~/.ollama/models` (Windows: `C:\Users\<you>\.ollama\models`)
+- anywhere you point `OLLAMA_MODELS`
+
+All discovered models appear in the UI and in `/v1/models` as `ollama/<name>:<tag>`.
+
+## Voice mode
+
+Works out of the box with **zero extra installs**:
+
+- Microphone → your browser's speech recognition → OmniRun
+- OmniRun → your browser's speech synthesis → speakers
+- Includes the animated walking anime companion with lip-sync
+
+(Optional: set `GEMINI_API_KEY` to swap in cloud-grade transcription/TTS.)
+
+## Tools (built-in, local, no API keys)
+
+The dashboard has a **Tools** panel where you (or the model via the OpenAI API) can run:
+
+| Tool | What it does | Needs anything? |
+|------|--------------|------------------|
+| `weather_time` | Live weather + local time for any city (Open-Meteo) | Nothing — free, no key |
+| `web_search` | Live web search (DuckDuckGo) | Nothing — free, no key |
+| `fetch_url` | Fetch a public page and extract clean text | Nothing |
+| `rss_read` | Read RSS/Atom feeds (with presets) | Nothing |
+| `playwright_browse` | Headless local browser: read pages, extract tables, screenshots, click/fill | Auto-detects local Chrome/Edge/Chromium; falls back to plain HTTP read |
+| `home_assistant` | Smart-home entity control | Only if you use Home Assistant |
+
+Every tool run requires an explicit confirmation in the UI (`approved: true` on `/api/tools/execute`) — nothing runs without you clicking allow.
+
+### Hooking up your own local tools (webhooks)
+
+Add any local HTTP service as a tool under `tools.webhooks` in `omnirun.yaml` — for example hooking the INSA fact brain, the Xerj local search index, or a local image server:
+
+```yaml
+tools:
+  webhooks:
+    - id: ask_insa
+      name: Ask INSA Brain
+      description: Ask your local INSA fact brain a question.
+      category: data
+      method: POST
+      url: http://localhost:8900/query
+      body_template: '{"text": "{{text}}"}'
+      parameters:
+        - name: text
+          type: string
+          required: true
+          description: The question to ask
+```
+
+GET webhooks pass the arguments as query params, POST/PUT webhooks interpolate `{{arg}}` into `body_template`. Header values may reference environment variables with `${VAR_NAME}` (e.g. tokens). Webhooks to `localhost` are allowed — public web tools are restricted to public URLs only.
 
 ## OpenAI-compatible API
 
-Start OmniRun, then configure compatible tools with:
-
-```text
-Base URL: http://localhost:3000/v1
-API key: not required for local use
-```
-
-List models:
-
-```bash
-curl http://localhost:3000/v1/models
-```
-
-Create a chat completion:
+Point any OpenAI SDK or tool at `http://localhost:3000/v1`:
 
 ```bash
 curl http://localhost:3000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{
-    "model": "auto",
-    "messages": [{"role":"user","content":"Hello!"}],
-    "stream": true
-  }'
+  -d '{"model":"auto","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
+
+curl http://localhost:3000/v1/models
 ```
 
-## Configuration
+## Configuration (`omnirun.yaml`)
 
-OmniRun creates `omnirun.yaml` on first boot. It can be edited from the dashboard or directly while the server is running.
+Auto-created on first boot; edit it live from the UI (Quick Controls or raw YAML). Per-model options include `n_gpu_layers`, `ctx_size`, `system_prompt`, `mmproj_file` (vision), and `embeddings: true` for embedding models.
 
 ```yaml
 routing:
-  default_mode: auto
+  default_mode: auto          # auto | local | cloud
   max_local_tokens: 4096
   fallback_on_local_error: true
-cloud:
-  default_model: gemini-2.5-flash
-  reasoning_model: gemini-2.5-pro
 models:
   local-fast:
     repo: bartowski/Llama-3.2-3B-Instruct-GGUF
     file: Llama-3.2-3B-Instruct-Q4_K_M.gguf
     n_gpu_layers: -1
     ctx_size: 4096
-    system_prompt: You are a fast, concise local AI assistant.
 ```
-
-Per-model options include `n_gpu_layers`, `ctx_size`, `system_prompt`, `mmproj_file`, and `embeddings`.
-
-## Environment variables
-
-| Variable | Purpose |
-| --- | --- |
-| `LLAMA_SERVER_BIN` | Full path to the llama.cpp `llama-server` executable |
-| `OLLAMA_MODELS` | Custom root for Ollama `manifests/` and `blobs/` |
-| `GEMINI_API_KEY` | Enables Gemini cloud inference and voice features |
-| `HOST` | Bind interface; defaults to `127.0.0.1` on local workstations (`0.0.0.0` in managed containers) |
-| `PORT` | HTTP port; defaults to `3000` |
-| `NODE_ENV` | Set to `production` when using `npm start` |
-| `HOME_ASSISTANT_URL` | Optional Home Assistant base URL |
-| `HOME_ASSISTANT_TOKEN` | Optional server-side Home Assistant token (or store in Encrypted Secrets Vault) |
-| `PLAYWRIGHT_CHROMIUM_PATH` | Optional browser executable for the Playwright tool |
-| `OMNIRUN_ADMIN_USERNAME` | Optional username for env-configured admin (defaults to `admin`) |
-| `OMNIRUN_ADMIN_PASSWORD` | Optional preconfigured admin password (overrides first-run interactive setup) |
-| `OMNIRUN_SESSION_SECRET` | Optional HMAC signing key for Bearer session tokens |
-| `OMNIRUN_MASTER_KEY` | Optional master passphrase for AES-256-GCM encrypted secrets vault |
-| `OMNIRUN_CORS_ORIGINS` | Optional comma-separated list of exact allowed CORS origins (wildcard `*` rejected) |
-| `OMNIRUN_REQUIRE_AUTH` | Set to `false` only to allow unauthenticated `127.0.0.1` loopback access (always enforced on LAN) |
-
-The `.env.example` file documents the available values, but OmniRun does not read `.env` automatically. Export variables or configure them in your launcher/platform.
 
 ## Troubleshooting
 
-- **Cloud Sandbox mode:** set `LLAMA_SERVER_BIN` to the executable or add `llama-server` to `PATH`.
-- **CSS or styles missing:** run `npm install` again. If native packages were blocked, use npm's build-script approval command for that npm version, then run `npm install` again.
-- **Server does not start:** confirm Node.js 20+ and run `npm install` again; for development, use `npm run dev`.
-- **Ollama models are missing:** set `OLLAMA_MODELS` to the directory containing `manifests/` and `blobs/`.
-- **Port already in use:** set `PORT` to another value, such as `3001`.
-- **Local model does not fit:** choose a smaller parameter count or lower quantization, or reduce `ctx_size`.
-
-## Network and security
-
-OmniRun binds to `127.0.0.1` by default on local workstations and requires authentication before exposing control-plane or `/v1` network services:
-
-- **Authentication & RBAC:** Claim the initial administrator account on first launch (or set `OMNIRUN_ADMIN_PASSWORD`). Passwords are salted and hashed with `scrypt`, sessions use in-memory HMAC-SHA256 Bearer tokens, and users can be assigned `admin`, `operator`, `member`, or `viewer` roles.
-- **Scoped API keys:** Issue `sk-omnirun-*` keys (SHA-256 hashed at rest) restricted by scope (`inference`, `tools`, `models`, `benchmark`, `train`, `build`, `admin`), expiration, and optional rate/quota overrides.
-- **Per-user permissions & isolated tenancy:** Restrict each account's `allowedModels` and `allowedTools` (with wildcard matching), enforce sliding-window RPM limits, per-request token caps, and daily UTC token quotas (HTTP `429` + `Retry-After`), and isolate chat history under `~/.omnirun/tenants/<userId>/`.
-- **CORS, CSRF & encrypted secrets:** Wildcard CORS is disabled; only same-origin and explicitly allowlisted origins are accepted. Server secrets (such as `GEMINI_API_KEY` or `HOME_ASSISTANT_TOKEN`) can be encrypted at rest with AES-256-GCM in `~/.omnirun/security/secrets.enc.json` (`0600`), and all security/inference actions are appended to `~/.omnirun/security/audit.jsonl`.
-- **Public exposure:** Do not expose OmniRun directly to the public internet without TLS termination via a reverse proxy.
+- **"Cloud Sandbox mode"** → `llama-server` wasn't found. Check `LLAMA_SERVER_BIN` points to the real `llama-server(.exe)` file.
+- **CSS missing / styles broken** → the tailwind native package didn't install. Run `npm install-scripts approve @tailwindcss/oxide` then `npm install`.
+- **`npx tsx` fails to start** → approve esbuild: `npm install-scripts approve esbuild`, then `npm install`.
+- **Ollama models not listed** → set `OLLAMA_MODELS` to the folder that contains `manifests/` and `blobs/`.
+- **Port already in use** → change `PORT` (e.g. 3001).
 
 ## Project structure
 
-- `server.ts` — Express entry point, security middleware, and Next.js integration
-- `server/securityManager.ts` — Auth (`scrypt`/Bearer/API keys), RBAC, AES-256-GCM vault, tenant isolation, quotas, and audit logs
-- `server/llamaManager.ts` — llama-server process lifecycle and model downloads
-- `server/ollamaScanner.ts` — zero-daemon Ollama model discovery
-- `server/router.ts` — local/cloud routing, per-user permissions, rate limits, and OpenAI-compatible `/v1` routes
-- `server/telemetry.ts` — system hardware telemetry
-- `server/voice.ts` and `lib/voice.ts` — server and browser voice handling
-- `server/config.ts` — `omnirun.yaml` loading and validation
-- `server/tools.ts` — dashboard tool integrations
-- `components/` — chat, dashboard, model, benchmark, training, build, security, and configuration UI
-- `app/` — Next.js pages and routes
+- `server.ts` — Express entry: control plane + OpenAI `/v1` routes + Next.js
+- `server/llamaManager.ts` — llama-server process lifecycle, HF downloads
+- `server/ollamaScanner.ts` — zero-daemon Ollama blob resolver
+- `server/router.ts` — smart hybrid router
+- `server/telemetry.ts` — CPU / RAM / GPU / disk telemetry
+- `server/voice.ts`, `lib/voice.ts` — voice pipeline
+- `components/` — dashboard, chat, anime bot, model & config UIs
